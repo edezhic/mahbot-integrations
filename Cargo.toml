@@ -1,0 +1,35 @@
+[package]
+name = "mahbot-integrations"
+version = "0.1.0"
+description = "Channels and services for MahBot: the channel interface a transport and its host share."
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/edezhic/mahbot-integrations"
+readme = "README.md"
+rust-version = "1.96"
+
+[dependencies]
+async-trait = "0.1"
+anyhow = "1.0"
+base64 = "0.23"
+# Only the codecs the marker grammar accepts as pictures: no decoder is pulled for a format the
+# interface refuses.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+regex = "1.13"
+reqwest = { version = "0.13", default-features = false, features = [
+    "http2",
+    "json",
+    "stream",
+    "multipart",
+    "query",
+    "rustls-no-provider",
+] }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+strum = { version = "0.28", features = ["derive"] }
+tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "sync"] }
+unicase = "2.10"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

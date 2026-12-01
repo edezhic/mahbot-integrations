@@ -28,6 +28,17 @@ is created. Nothing here decides what a message means or who may see it.
   first services appear.
 - **Stage 3**: a published version of this package, which the product pins exactly.
 
+## Provenance
+
+The channel interface is a snapshot of the product's `src/channels/contract.rs` and its `contract/`
+submodules at product commit `a57d1175ff6ea912ce594a4352973f2023ed201c` (version 0.11.3). Until
+stage 3 the product's copy is the authoritative one and this package's copy is a snapshot of it: a
+change made here that the product does not have is a change to re-sync, not a divergence to keep.
+The snapshot differs from the product's copy in exactly two ways: `ChannelServices::builder` and
+`ChannelServicesBuilder` are added so the service bundle can be built from outside the crate, and
+the documentation describes this package, with links to private items replaced by the values or
+descriptions they stood for.
+
 ## Ground rules
 
 - Rust, edition 2024, `rust-version` no higher than the toolchain the product's MSRV allows.
