@@ -74,7 +74,7 @@ it may call, and nothing else is exported.
 
 ## Ground rules
 
-- Rust, edition 2024, `rust-version` no higher than the toolchain the product's MSRV allows.
+- Rust, edition 2024, `rust-version` 1.99.1: the minimum compiler version this package requires.
 - No new public symbol exists only to make a test possible; a test asserts no more than it shows.
 - A comment says what a thing does and what its caller must know. It does not narrate internal
   transitions, who calls whom, or why a type is shaped as it is.
