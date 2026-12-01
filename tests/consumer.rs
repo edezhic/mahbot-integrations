@@ -102,14 +102,28 @@ impl Staging for Stage {
 
 struct Http;
 
+impl Http {
+    fn build(bound: Duration, redirect: reqwest::redirect::Policy) -> reqwest::Client {
+        static PROVIDER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        PROVIDER.get_or_init(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+        reqwest::Client::builder()
+            .timeout(bound)
+            .redirect(redirect)
+            .build()
+            .expect("the consumer's client builds")
+    }
+}
+
 #[async_trait]
 impl OutboundHttp for Http {
-    fn client(&self, _bound: Duration) -> reqwest::Client {
-        unreachable!("the consumer makes no request, so no client is built")
+    fn client(&self, bound: Duration) -> reqwest::Client {
+        Self::build(bound, reqwest::redirect::Policy::default())
     }
 
-    fn client_without_redirects(&self, _bound: Duration) -> reqwest::Client {
-        unreachable!("the consumer makes no request, so no client is built")
+    fn client_without_redirects(&self, bound: Duration) -> reqwest::Client {
+        Self::build(bound, reqwest::redirect::Policy::none())
     }
 
     async fn get_guarded(
@@ -245,6 +259,7 @@ impl Outbound for Delivery {
     }
 }
 
+/// A host that never starts a wind-down: the channel runs until the host stops it.
 struct Shutdown;
 
 #[async_trait]
@@ -257,11 +272,39 @@ impl WindDown for Shutdown {
         false
     }
 
-    async fn draining(&self) {}
+    async fn draining(&self) {
+        std::future::pending().await
+    }
 
-    async fn stopped(&self) {}
+    async fn stopped(&self) {
+        std::future::pending().await
+    }
 
-    async fn pause(&self, _duration: Duration) {}
+    async fn pause(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// A local relay at an address nothing serves: the channel is served from it, and every call fails
+/// fast.
+struct DeadRelay;
+
+impl LocalRelay for DeadRelay {
+    fn mode(&self) -> RelayMode {
+        RelayMode::Local
+    }
+
+    fn address(&self) -> Option<String> {
+        Some("http://127.0.0.1:9".to_string())
+    }
+
+    fn incoming_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 struct Echo;
@@ -365,4 +408,97 @@ fn a_host_can_claim_its_credential_keys() {
 
     assert_eq!(owner.channel, "echo");
     assert_eq!(owner.keys, &["echo_token"]);
+}
+
+#[tokio::test]
+async fn a_host_can_reach_the_telegram_entry_points() {
+    use mahbot_integrations::channels::telegram;
+
+    assert_eq!(telegram::NAME, "telegram");
+    assert_eq!(telegram::CLOUD_API_BASE, "https://api.telegram.org");
+    assert_eq!(
+        telegram::REJECTED_TOKEN_PREFIX,
+        "Telegram rejected the bot token — "
+    );
+
+    let services = bundle();
+    let claim = telegram::credential_claim(services.clone());
+    assert_eq!(claim.channel, telegram::NAME);
+    assert_eq!(claim.keys, &["telegram_bot_token"]);
+
+    let channel = telegram::build(services).expect("a channel from the bundle");
+    assert_eq!(channel.name(), telegram::NAME);
+
+    // Both relay operations go through the host's outbound http. Nothing serves this address, so
+    // each reports the failure — without the token its URL carried.
+    let error = telegram::probe_bot(&Http, "http://127.0.0.1:9", "token")
+        .await
+        .expect_err("nothing serves that address");
+    assert!(
+        error.to_string().contains("Failed to reach Telegram API"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("token"), "{error}");
+
+    let error = telegram::log_out(&Http, "http://127.0.0.1:9", "token")
+        .await
+        .expect_err("nothing serves that address");
+    assert!(
+        error.to_string().contains("could not be reached"),
+        "{error}"
+    );
+    // The context alone never shows the transport error, so the chain is what the token check reads.
+    assert!(!format!("{error:#}").contains("token"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_host_can_check_a_stored_credential() {
+    use mahbot_integrations::channels::telegram;
+
+    let mut services = bundle();
+    services.relay = Arc::new(DeadRelay);
+    let claim = telegram::credential_claim(services);
+
+    // The check reaches the relay the bundle names, before any listener exists.
+    let error = (claim.validate)("token".to_string())
+        .await
+        .expect_err("nothing serves the relay");
+    assert!(
+        error.to_string().contains("Failed to reach Telegram API"),
+        "{error}"
+    );
+    assert!(!format!("{error:#}").contains("token"), "{error:#}");
+}
+
+/// A host builds a channel from a bundle, starts its listener and stops it: the listener keeps
+/// running while the relay it retries never answers, and ends when the host asks.
+#[tokio::test]
+async fn a_host_can_start_and_stop_the_telegram_listener() {
+    use mahbot_integrations::channels::telegram;
+
+    let mut services = bundle();
+    services.relay = Arc::new(DeadRelay);
+    let channel = telegram::build(services).expect("a local relay address serves a channel");
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let mut listener = tokio::spawn({
+        let channel = Arc::clone(&channel);
+        async move { channel.listen(tx).await }
+    });
+
+    // The listener is live: it is retrying the handshake rather than having returned.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut listener)
+            .await
+            .is_err(),
+        "the listener keeps running until it is stopped"
+    );
+    assert!(
+        channel.stop().await.expect("the listener stops"),
+        "the listener is no longer running"
+    );
+    listener
+        .await
+        .expect("the listener task")
+        .expect("a stopped listener ends cleanly");
 }

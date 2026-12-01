@@ -12,6 +12,8 @@ rust-version = "1.96"
 async-trait = "0.1"
 anyhow = "1.0"
 base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Only the codecs the marker grammar accepts as pictures: no decoder is pulled for a format the
 # interface refuses.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -27,9 +29,23 @@ reqwest = { version = "0.13", default-features = false, features = [
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 strum = { version = "0.28", features = ["derive"] }
-tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "sync"] }
+tempfile = "3"
+tokio = { version = "1.50", default-features = false, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7", default-features = false }
+tracing = { version = "0.1", default-features = false }
 unicase = "2.10"
 unicode-normalization = "0.1"
+url = "2"
 
 [dev-dependencies]
-tempfile = "3"
+# The transport builds its clients through the host; the tests' host double builds them directly,
+# and reqwest's `rustls-no-provider` path needs a provider installed before the first one.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tracing-subscriber = "0.3"
