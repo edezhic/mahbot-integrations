@@ -1,7 +1,7 @@
 [package]
 name = "mahbot-integrations"
 version = "0.1.0"
-description = "Channels and services for MahBot: the channel interface a transport and its host share."
+description = "Channels and services for MahBot: the interfaces a transport or service and its host share, the Telegram channel, and the mail service."
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/edezhic/mahbot-integrations"
@@ -13,10 +13,16 @@ async-trait = "0.1"
 anyhow = "1.0"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+# Mail arrives in whatever charset the sender declared; the mail reader decodes it rather than
+# returning mojibake.
+encoding_rs = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Only the codecs the marker grammar accepts as pictures: no decoder is pulled for a format the
 # interface refuses.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# An authorization proves its exchange with an unguessable state and verifier, so the service
+# needs a random source and SHA-256 for the PKCE challenge.
+rand = "0.10"
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = [
     "http2",
@@ -28,12 +34,18 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = "0.11"
 strum = { version = "0.28", features = ["derive"] }
+# The Telegram channel writes a fetched upload into a directory that removes itself; the tests use
+# it for the same kind of scratch space.
 tempfile = "3"
+# `net` is the loopback listener an authorization answers its redirect on; the rest is the
+# transport's.
 tokio = { version = "1.50", default-features = false, features = [
     "fs",
     "io-util",
     "macros",
+    "net",
     "rt-multi-thread",
     "sync",
     "time",
@@ -48,4 +60,7 @@ url = "2"
 # The transport builds its clients through the host; the tests' host double builds them directly,
 # and reqwest's `rustls-no-provider` path needs a provider installed before the first one.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The exchange and the account write a completed consent starts are bounded in real time; the tests
+# drive those bounds with tokio's paused clock instead of waiting them out.
+tokio = { version = "1.50", default-features = false, features = ["test-util"] }
 tracing-subscriber = "0.3"

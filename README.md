@@ -10,9 +10,10 @@ agent pipeline. This repository holds what talks to the outside world:
   arrives here copied as-is from the product's stage-1 work and becomes this package's own
   contract.
 - **Channels** — starting with Telegram, copied here whole together with its tests.
-- **Service interfaces** — one interface per external service, and the services themselves:
-  mail and calendars first, one tool per service, credentials per account, checks on a schedule
-  by a service of the product rather than a script outside it.
+- **Services** — one interface per external service, and the services themselves: mail and
+  calendars first, one tool per service granted as a whole, credentials per account. A check on a
+  schedule is not this package's: scheduling stays the product's, which fires a tool when a check
+  is due rather than running a script outside itself.
 
 ## Boundary
 
@@ -20,6 +21,60 @@ This package owns keys, addresses, wire formats, tokens, queues and bytes. It do
 people, accounts, authorship, the board, tickets, the UI or policy: the product implements the
 storage and state interfaces this package declares and hands them to a channel or service when it
 is created. Nothing here decides what a message means or who may see it.
+
+## Services
+
+A **service** is one external service this package speaks to — mail today — that a host grants as a
+whole and wraps as one tool. It is not the product's background unit, not a channel's sender and
+not a model provider: it does no work on its own, nothing polls, and nothing wakes on a timer. It
+acts when its tool is called, and the only thing that can make it wait is an authorization the host
+started and finished.
+
+An **account** is a mail account: an address a person recognizes, the provider it belongs to, and
+the credential that lets the service act for it. It is not a person, not a product user and not a
+channel sender. Accounts belong to the host, which holds them in the storage it hands over and is
+the custodian of the tokens; nothing here decides who may see what.
+
+A provider registration is the application a person created, never the provider's endpoints or
+permissions: those belong to this package's profile for that provider.
+
+## Wire format
+
+The host acts on a fixed set of forms in the text it is handed. They are wire format, not shared
+code, and this is the one list both halves keep to:
+
+- `[IMAGE:…]`, `[AUDIO:…]`, `[VIDEO:…]`, `[FILE:…]` — a produced file, in any casing.
+- `![alt](url)` — a markdown picture.
+- `mahbot-file:<target>` — a file the desktop reveals.
+- `[Saved image: …]`, `[Saved video: …]`, `[Saved audio: …]`, and
+  `[Audio transcription of …]:` / `[Video transcription of …]:` — persisted legacy forms.
+- `[Output saved to …]` and `[view with: read …]` — the shell's hand-over lines.
+
+A service makes text that came out of a message inert before it reaches an answer or the spill file
+it writes: the brackets become parentheses, the file URI loses its prefix, any character that
+reorders or disguises text — a bidi override or mark, a line or paragraph separator — becomes `_`,
+and so does any other control character except the line breaks a body keeps. So nothing in a
+subject, a body, a sender's name or an attachment name arrives as something the host would act on or
+reads as other text. Only a marker the package itself emits is a marker.
+
+## Files
+
+Files a service produces — a saved attachment, or the whole of an answer too long for the budget —
+land in the directory the host names, which is absolute and inside the workspace the work is being
+done for, as other produced files already do. The service names them and hands them over; it
+deletes nothing it has handed over, and retention is the host's. A relative directory and a
+directory that is a symlink are both refused.
+
+A saved attachment is the sender's bytes exactly, because a faithful copy is the point. It is data,
+not a message: the host must not read it as one. The service defuses what it renders, never what it
+saves.
+
+## A Google client
+
+A self-hosting person supplies their own OAuth client; this package ships no client secret of its
+own. The client must accept a redirect on a random loopback port, which is where the authorization
+listener binds. While the client is unpublished, Google expires refresh tokens within days, and the
+account is then reported as needing authorization again.
 
 ## Stages
 
@@ -67,10 +122,14 @@ Until stage 3 the product's copy stays authoritative for behaviour and the produ
 copy. A behaviour change made here that the product does not have is a divergence to reconcile
 before stage 3; a behaviour change made in the product after the snapshot is one to re-sync here.
 
+The services half is not a snapshot: it is new work in this package and has no counterpart in the
+product.
+
 ## Host surface
 
 A host reaches the Telegram channel at `channels::telegram`; the module documents the entry points
-it may call, and nothing else is exported.
+it may call, and nothing else is exported. It reaches the mail service at `services::mail`, and the
+ports it supplies and the values it reads back are in `services::contract`.
 
 ## Ground rules
 
