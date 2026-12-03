@@ -18,18 +18,31 @@ use std::time::Duration;
 
 // The shared test files name `crate::services`, so this mirrors it for the out-of-crate build.
 mod services {
+    pub(crate) use crate::text;
     pub use mahbot_integrations::services::{contract, mail};
 }
 
-// The consumer uses only part of each shared file; the in-crate copies catch unused surface.
+// The shared MIME file decodes a part's charset through `services::text`.
+#[path = "../src/services/text.rs"]
+#[expect(dead_code, reason = "the consumer decodes a charset but reads no HTML")]
+mod text;
+
 #[path = "../src/services/mail/fake.rs"]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the consumer uses the fake through the harness helpers"
+)]
 mod fake;
 #[path = "../src/services/mail/harness.rs"]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the consumer drives the fake through part of the harness"
+)]
 mod harness;
+#[path = "../src/services/mail/mime.rs"]
+mod mime;
 
-use self::fake::{FakeGoogle, Seeded};
+use self::fake::{FakeGoogle, Seeded, SentRecord};
 use self::harness::{
     ask, at, browser, continuation, drive_authorization, handle_of, ids, saved_file,
 };
@@ -38,7 +51,7 @@ const CLIENT_ID: &str = "client-id";
 const CLIENT_SECRET: &str = "client-secret";
 const REDIRECT_PATH: &str = "/oauth2/callback";
 const CODE: &str = "code-1";
-const GMAIL_READONLY: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const GMAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 
 /// The host's account storage, in memory, holding each record in the serialized form a host would
 /// persist and rebuilding it on read.
@@ -285,6 +298,31 @@ async fn the_tool_surface_is_the_one_a_host_wraps() {
         tool.usable,
         "a service with a Google registration can do work"
     );
+
+    let actions: Vec<&str> = tool.schema["properties"]["action"]["enum"]
+        .as_array()
+        .expect("the action enum")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        [
+            "send", "reply", "forward", "draft", "move", "archive", "trash", "mark",
+        ]
+        .iter()
+        .all(|writing| actions.contains(writing)),
+        "the tool cannot write: {actions:?}"
+    );
+    // `attach` names the files a message carries; `attachments` filters messages by whether they
+    // carry one.
+    let properties = tool.schema["properties"]
+        .as_object()
+        .expect("the arguments");
+    assert!(
+        properties["attach"]["items"]["type"] == json!("string")
+            && properties["attachments"]["type"] == json!("boolean"),
+        "attach and attachments are not distinct arguments"
+    );
 }
 
 #[tokio::test]
@@ -345,7 +383,7 @@ async fn an_authorization_is_proved_with_pkce_and_stored_through_the_host() {
             .credentials
             .granted
             .iter()
-            .any(|scope| scope == GMAIL_READONLY),
+            .any(|scope| scope == GMAIL_MODIFY),
         "the grant the provider issued was not stored"
     );
     assert!(!stored[0].default);
@@ -375,7 +413,7 @@ async fn every_action_answers_over_the_hosts_ports() {
     let accounts = ask(&service, json!({"action": "accounts"})).await;
     assert_eq!(
         accounts,
-        "me@gmail.com — google — usable\nNo account is the default."
+        "me@gmail.com — google — is usable for reading and writing\nNo account is the default."
     );
 
     let folders = ask(&service, json!({"action": "folders"})).await;
@@ -475,7 +513,7 @@ async fn every_action_answers_over_the_hosts_ports() {
     assert_eq!(default, "The default account is now me@gmail.com.");
     assert_eq!(
         ask(&service, json!({"action": "accounts"})).await,
-        "me@gmail.com — google — usable — default"
+        "me@gmail.com — google — is usable for reading and writing — default"
     );
 
     let forgot = ask(&service, json!({"action": "forget"})).await;
@@ -486,6 +524,282 @@ async fn every_action_answers_over_the_hosts_ports() {
         ask(&service, json!({"action": "accounts"})).await,
         "There is no mail account."
     );
+}
+
+/// A file in the host's directory, named by its absolute path.
+fn file(world: &World, name: &str, bytes: &[u8]) -> String {
+    let path = world.dir.path().join(name);
+    std::fs::write(&path, bytes).expect("a file in the host's directory");
+    path.to_str().expect("a path").to_string()
+}
+
+/// The message the provider accepted last, as it read the bytes back.
+fn last_sent(world: &World) -> SentRecord {
+    world
+        .fake
+        .sent()
+        .pop()
+        .expect("a message the provider accepted")
+}
+
+#[tokio::test]
+async fn every_writing_action_answers_over_the_hosts_ports() {
+    let world = World::new();
+    world.seed_mailbox();
+    // A message that addresses this account by name, which a reply-all must leave out.
+    world.fake.seed(
+        Seeded::new(
+            "m7",
+            "t7",
+            "Boss <boss@corp.example>",
+            "Planning",
+            at("2026-03-15T12:00:00Z"),
+        )
+        .labels(&["INBOX"])
+        .to("Alice <alice@example.com>, Me <me@gmail.com>")
+        .cc("carol@example.com")
+        .text("plan the week"),
+    );
+    let service = world.service();
+    assert_eq!(
+        authorize(&service, &world.fake, "me@gmail.com").await,
+        AuthorizationOutcome::Authorized {
+            address: "me@gmail.com".to_string(),
+            provider: "google".to_string(),
+        }
+    );
+
+    // A send carries its copy, its blind copy, its subject, its body and its file.
+    let note = file(&world, "note.txt", b"the note");
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "cc": ["carol@example.com"],
+            "bcc": ["secret@example.com"],
+            "subject": "Hello",
+            "body": "the body",
+            "attach": [note],
+        }),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    assert!(answer.contains("It is in SENT."), "{answer}");
+    assert!(answer.contains("It carried: note.txt"), "{answer}");
+    let sent = last_sent(&world);
+    assert_eq!(sent.message.to, ["alice@example.com"]);
+    assert_eq!(sent.message.cc, ["carol@example.com"]);
+    assert_eq!(sent.message.bcc, ["secret@example.com"]);
+    assert_eq!(sent.message.subject, "Hello");
+    assert_eq!(sent.message.body, "the body");
+    assert_eq!(sent.message.attachments[0].name, "note.txt");
+    assert_eq!(sent.message.attachments[0].bytes, b"the note");
+
+    // A reply joins the conversation it answers, addresses the sender and answers the subject.
+    let answer = ask(
+        &service,
+        json!({"action": "reply", "message": "m1", "body": "thank you"}),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    let reply = last_sent(&world);
+    assert_eq!(reply.thread, "t1");
+    assert_eq!(reply.message.to, ["Boss <boss@corp.example>"]);
+    assert!(
+        reply.message.subject.starts_with("Re: "),
+        "{}",
+        reply.message.subject
+    );
+
+    // A reply-all addresses everyone but this account, even where a header names it with a display
+    // name.
+    ask(
+        &service,
+        json!({"action": "reply", "message": "m7", "body": "noted", "reply_all": true}),
+    )
+    .await;
+    let everyone = last_sent(&world);
+    let addressed: Vec<String> = everyone
+        .message
+        .to
+        .iter()
+        .chain(&everyone.message.cc)
+        .chain(&everyone.message.bcc)
+        .cloned()
+        .collect();
+    assert!(
+        addressed
+            .iter()
+            .any(|address| address.contains("alice@example.com")),
+        "the reply-all addressed {addressed:?}"
+    );
+    assert!(
+        !addressed
+            .iter()
+            .any(|address| address.contains("me@gmail.com")),
+        "the reply-all addressed this account: {addressed:?}"
+    );
+
+    // A forward carries the original's file and starts its own conversation.
+    ask(
+        &service,
+        json!({
+            "action": "forward",
+            "message": "m3",
+            "to": ["alice@example.com"],
+            "body": "see below",
+        }),
+    )
+    .await;
+    let forwarded = last_sent(&world);
+    assert_eq!(
+        forwarded.message.attachments[0].bytes,
+        b"the sender's bytes"
+    );
+    assert_ne!(
+        forwarded.thread, "t3",
+        "the forward joined the original's conversation"
+    );
+
+    // A draft is kept, changed and then sent with what it now holds.
+    let created = ask(
+        &service,
+        json!({
+            "action": "draft",
+            "operation": "create",
+            "to": ["alice@example.com"],
+            "subject": "Hello",
+            "body": "the body",
+        }),
+    )
+    .await;
+    assert!(
+        created.starts_with("Draft ") && created.ends_with(" is saved."),
+        "{created}"
+    );
+    let draft = created
+        .strip_prefix("Draft ")
+        .and_then(|rest| rest.split_once(" is saved."))
+        .map(|(draft, _)| draft.to_string())
+        .expect("the answer names the draft");
+    let edited = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "body": "another body"}),
+    )
+    .await;
+    assert_eq!(edited, format!("Draft {draft} is updated."));
+    let sent_answer = ask(
+        &service,
+        json!({"action": "draft", "operation": "send", "draft": draft}),
+    )
+    .await;
+    assert!(sent_answer.contains("The draft was sent."), "{sent_answer}");
+    let drafted = last_sent(&world);
+    assert_eq!(drafted.message.body, "another body");
+    assert_eq!(drafted.message.subject, "Hello");
+    assert!(world.fake.drafts().is_empty());
+
+    // A discarded draft leaves the drafts and cannot be sent.
+    let spare = ask(
+        &service,
+        json!({
+            "action": "draft",
+            "operation": "create",
+            "to": ["alice@example.com"],
+            "subject": "Spare",
+            "body": "never sent",
+        }),
+    )
+    .await;
+    let spare = spare
+        .strip_prefix("Draft ")
+        .and_then(|rest| rest.split_once(" is saved."))
+        .map(|(draft, _)| draft.to_string())
+        .expect("the answer names the draft");
+    let discarded = ask(
+        &service,
+        json!({"action": "draft", "operation": "discard", "draft": spare}),
+    )
+    .await;
+    assert_eq!(discarded, format!("Draft {spare} is discarded."));
+    assert!(world.fake.drafts().is_empty());
+
+    // A message is in the folder only between being put there and being taken out.
+    let before = ask(&service, json!({"action": "list", "folder": "Label_1"})).await;
+    assert!(ids(&before).is_empty(), "{before}");
+    let into = ask(
+        &service,
+        json!({"action": "move", "message": "m4", "folder": "Label_1", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(into, "The message is in Label_1 now.");
+    let during = ask(&service, json!({"action": "list", "folder": "Label_1"})).await;
+    assert_eq!(ids(&during), ["m4"], "{during}");
+    let out = ask(
+        &service,
+        json!({"action": "move", "message": "m4", "folder": "Label_1", "direction": "remove"}),
+    )
+    .await;
+    assert_eq!(out, "The message is no longer in Label_1.");
+    let after = ask(&service, json!({"action": "list", "folder": "Label_1"})).await;
+    assert!(ids(&after).is_empty(), "{after}");
+
+    // Archiving takes a message out of the inbox.
+    let archived = ask(&service, json!({"action": "archive", "message": "m2"})).await;
+    assert_eq!(archived, "The message is no longer in the inbox.");
+    let inbox = ask(&service, json!({"action": "list", "folder": "INBOX"})).await;
+    assert!(!ids(&inbox).contains(&"m2".to_string()), "{inbox}");
+
+    // The trash holds a message only while it is in it.
+    let trashed = ask(
+        &service,
+        json!({"action": "trash", "message": "m5", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(trashed, "The message is in the trash.");
+    let restored = ask(
+        &service,
+        json!({"action": "trash", "message": "m5", "direction": "remove"}),
+    )
+    .await;
+    assert_eq!(restored, "The message is no longer in the trash.");
+
+    // Each of the four states is set on the message.
+    for state in ["read", "unread", "starred", "unstarred"] {
+        let marked = ask(
+            &service,
+            json!({"action": "mark", "message": "m6", "state": state}),
+        )
+        .await;
+        assert_eq!(marked, format!("The message is marked {state}."));
+    }
+
+    // A message over the ceiling the provider states is refused with that ceiling.
+    world
+        .fake
+        .set(|controls| controls.limit = Some(1024 * 1024));
+    let big = file(&world, "big.bin", &vec![7u8; 2 * 1024 * 1024]);
+    let refused = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": [big]}),
+    )
+    .await;
+    assert!(
+        refused.contains("1 MB"),
+        "the limit the provider states is not named: {refused}"
+    );
+
+    // A send the provider did not confirm may have gone, and is not reported as a failure.
+    world
+        .fake
+        .set(|controls| controls.fail_write_transport = true);
+    let unconfirmed = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    assert!(unconfirmed.contains("may have been sent"), "{unconfirmed}");
 }
 
 #[tokio::test]
@@ -509,7 +823,7 @@ async fn a_second_service_over_the_same_storage_sees_the_account() {
     let second = world.service();
     assert_eq!(
         ask(&second, json!({"action": "accounts"})).await,
-        "me@gmail.com — google — usable\nNo account is the default."
+        "me@gmail.com — google — is usable for reading and writing\nNo account is the default."
     );
     let folders = ask(&second, json!({"action": "folders"})).await;
     assert!(

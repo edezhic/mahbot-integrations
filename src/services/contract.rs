@@ -348,8 +348,8 @@ pub struct ServiceBundle {
     pub providers: Vec<ProviderRegistration>,
     /// The accounts this grant covers, and their tokens at rest.
     pub accounts: Arc<dyn AccountStore>,
-    /// The directory the service may write files into: an absolute path inside the workspace the
-    /// work is being done for, which the host's own delivery accepts.
+    /// The directory the service writes files into and reads a caller-named file from: an absolute
+    /// path inside the workspace the work is being done for, which the host's own delivery accepts.
     pub output: PathBuf,
     /// The one-request port every request goes through.
     pub http: Arc<dyn HttpPort>,
@@ -397,7 +397,7 @@ impl ServiceBundleBuilder {
         self
     }
 
-    /// The directory the service may write files into.
+    /// The directory the service writes files into and reads a caller-named file from.
     pub fn output(mut self, output: impl Into<PathBuf>) -> Self {
         self.output = Some(output.into());
         self

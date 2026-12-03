@@ -65,16 +65,50 @@ done for, as other produced files already do. The service names them and hands t
 deletes nothing it has handed over, and retention is the host's. A relative directory and a
 directory that is a symlink are both refused.
 
+That directory is also where a file a service sends comes from: the caller names it inside the
+directory, by an absolute path inside it or by a path relative to it, and nothing outside it is
+read. A path that resolves outside, a symlink in any part of it, and anything that is not a regular
+file are refused, and a file too large to fit in the message the provider accepts, once its bytes
+are encoded, is refused before it is read; the provider's own limit covers the whole message, so a
+file that passes that check may still be refused with the limit the provider states. The files named
+together must fit as well: files that each fit but together do not are refused the same way.
+
 A saved attachment is the sender's bytes exactly, because a faithful copy is the point. It is data,
 not a message: the host must not read it as one. The service defuses what it renders, never what it
-saves.
+saves or sends.
+
+## Writing
+
+The mail tool writes as well as reads, under one grant covering both: `send`, `reply`, `forward` and
+`draft`, and `move`, `archive`, `trash` and `mark`. The body is the caller's own text; nothing is
+quoted, converted or composed for it. A reply joins the conversation it answers and gains `Re:`, a
+forward starts its own and gains `Fwd:`, and neither prefix is added twice. A reply never addresses
+the account itself, so a message the account sent names no one to answer; a reply-all addresses the
+message's sender and recipients and leaves the account out, and a blind copy never reappears. A
+forward carries the original's attachments.
+
+A draft is kept, edited, and sent or discarded later. An edit replaces the fields it is given, keeps
+the rest, keeps its attachments unless `attach` is given, and refuses rather than rewrites a draft
+that carries anything the tool would not write back as it found it — a header or content parameter
+it does not write and the provider does not keep, a part that is not the plain-text body, a file
+attachment whose type or disposition would change, or an encoded word it cannot decode. `move` is
+folder membership in or out, `archive` takes a message out of the inbox, `trash` names its direction,
+and `mark` sets read, unread, starred or unstarred.
+
+A write the provider accepted but did not confirm is reported as unconfirmed, never as a failure,
+and is not retried. An answer that cannot be written still says what happened, within the host's
+budget, so a change is never reported as one that did not happen.
 
 ## A Google client
 
 A self-hosting person supplies their own OAuth client; this package ships no client secret of its
 own. The client must accept a redirect on a random loopback port, which is where the authorization
-listener binds. While the client is unpublished, Google expires refresh tokens within days, and the
-account is then reported as needing authorization again.
+listener binds, and its consent screen must carry the Gmail scope for reading and writing,
+`https://www.googleapis.com/auth/gmail.modify`, or the authorization fails at the consent screen.
+One consent covers the whole mail tool: an account authorized before that scope was added holds a
+reading-only grant, and authorizing it again once widens it. While the client is unpublished,
+Google expires refresh tokens within days, and the account is then reported as needing
+authorization again.
 
 ## Stages
 

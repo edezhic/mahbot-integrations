@@ -3,7 +3,7 @@
 //! An answer that would exceed the budget is excerpted and the whole of it is written to a
 //! plain-text file in the output directory, handed over as `[FILE:<path>]`. When the budget cannot
 //! hold the notice and the reference, the answer carries the reference alone; when it cannot hold
-//! even that, the call fails.
+//! even that, the whole answer cannot be delivered.
 
 use std::path::Path;
 
@@ -13,11 +13,11 @@ const NOTICE: &str = "\n\nThe full answer is attached.\n";
 pub(crate) async fn within_budget(
     output: &Path,
     name: &str,
-    body: String,
+    body: &str,
     budget: usize,
 ) -> anyhow::Result<String> {
     if body.len() <= budget {
-        return Ok(body);
+        return Ok(body.to_string());
     }
     let path = super::files::write_unique(output, name, body.as_bytes()).await?;
     let reference = match super::files::marker(&path) {
@@ -46,7 +46,7 @@ mod tests {
     #[tokio::test]
     async fn a_short_answer_is_returned_as_written() {
         let dir = tempfile::tempdir().unwrap();
-        let answer = within_budget(dir.path(), "answer.txt", "short".to_string(), 100)
+        let answer = within_budget(dir.path(), "answer.txt", "short", 100)
             .await
             .unwrap();
         assert_eq!(answer, "short");
@@ -56,7 +56,7 @@ mod tests {
     async fn a_long_answer_is_excerpted_and_offered_as_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let body = "x".repeat(1000);
-        let answer = within_budget(dir.path(), "answer.txt", body.clone(), 200)
+        let answer = within_budget(dir.path(), "answer.txt", &body, 200)
             .await
             .unwrap();
         assert!(answer.len() <= 200);
@@ -73,11 +73,11 @@ mod tests {
     async fn a_budget_that_holds_only_the_reference_carries_only_the_reference() {
         let dir = tempfile::tempdir().unwrap();
         let body = "x".repeat(1000);
-        let roomy = within_budget(dir.path(), "answer.txt", body.clone(), 200)
+        let roomy = within_budget(dir.path(), "answer.txt", &body, 200)
             .await
             .unwrap();
         let reference_len = roomy.len() - roomy.rfind("[FILE:").unwrap();
-        let answer = within_budget(dir.path(), "answer.txt", body, reference_len + 8)
+        let answer = within_budget(dir.path(), "answer.txt", &body, reference_len + 8)
             .await
             .unwrap();
         assert!(answer.starts_with("[FILE:"));
@@ -87,7 +87,7 @@ mod tests {
     #[tokio::test]
     async fn a_budget_that_cannot_hold_the_reference_fails_and_leaves_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        let refused = within_budget(dir.path(), "answer.txt", "x".repeat(1000), 8).await;
+        let refused = within_budget(dir.path(), "answer.txt", &"x".repeat(1000), 8).await;
         assert!(refused.is_err());
         let mut entries = tokio::fs::read_dir(dir.path()).await.unwrap();
         assert!(entries.next_entry().await.unwrap().is_none());

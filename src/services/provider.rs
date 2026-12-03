@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Permission {
     MailRead,
+    MailWrite,
 }
 
 /// What the package knows about one provider.
@@ -63,8 +64,8 @@ const GMAIL_READONLY: &str = "https://www.googleapis.com/auth/gmail.readonly";
 const GMAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 const GMAIL_FULL: &str = "https://mail.google.com/";
 
-/// Google's profile: OAuth over the host's HTTP port, the Gmail read permission, and the account's
-/// address in the identity token's `email` claim.
+/// Google's profile: OAuth over the host's HTTP port, one Gmail grant covering reading and writing,
+/// and the account's address in the identity token's `email` claim.
 pub(crate) struct Google;
 
 impl ProviderProfile for Google {
@@ -88,20 +89,24 @@ impl ProviderProfile for Google {
     }
 
     fn scopes(&self) -> &'static [&'static str] {
-        &["openid", "email", GMAIL_READONLY]
+        &["openid", "email", GMAIL_MODIFY]
     }
 
     fn scope_for(&self, permission: Permission) -> &'static str {
         match permission {
-            Permission::MailRead => GMAIL_READONLY,
+            // One consent covers the whole tool: the write scope reads as well.
+            Permission::MailRead | Permission::MailWrite => GMAIL_MODIFY,
         }
     }
 
+    /// A grant made before the write scope existed covers reading only.
     fn grants(&self, granted: &[String], permission: Permission) -> bool {
         let required = self.scope_for(permission);
-        granted
-            .iter()
-            .any(|scope| scope == required || scope == GMAIL_MODIFY || scope == GMAIL_FULL)
+        granted.iter().any(|scope| {
+            scope == required
+                || scope == GMAIL_FULL
+                || (permission == Permission::MailRead && scope == GMAIL_READONLY)
+        })
     }
 
     fn extra_authorization_params(

@@ -3,7 +3,8 @@
 //! Message text is made inert before it reaches an answer.
 
 use super::backend::{
-    Conversation, FolderList, Message, MessagePage, MessageSummary, NoteKind, QueryNote,
+    Conversation, Direction, FolderList, Mark, Message, MessagePage, MessageSummary, NoteKind,
+    QueryNote, Sent,
 };
 use crate::services::defuse::{defuse, defuse_line};
 use crate::services::files;
@@ -133,6 +134,63 @@ pub(crate) fn attachment(name: &str, size: usize, path: &Path) -> anyhow::Result
         size,
         files::marker(path)?
     ))
+}
+
+/// "The message was sent. It is in SENT." plus the files it carried.
+pub(crate) fn sent(lead: &str, sent: &Sent, attachments: &[String]) -> String {
+    let mut out = format!("{lead}.");
+    if let Some(location) = &sent.location {
+        let _ = write!(out, " It is in {}.", defuse_line(location));
+    }
+    carried(&mut out, attachments);
+    out
+}
+
+pub(crate) fn draft_saved(draft: &str, attachments: &[String]) -> String {
+    let mut out = format!("Draft {} is saved.", defuse_line(draft));
+    carried(&mut out, attachments);
+    out
+}
+
+pub(crate) fn draft_updated(draft: &str, attachments: &[String]) -> String {
+    let mut out = format!("Draft {} is updated.", defuse_line(draft));
+    carried(&mut out, attachments);
+    out
+}
+
+pub(crate) fn draft_discarded(draft: &str) -> String {
+    format!("Draft {} is discarded.", defuse_line(draft))
+}
+
+pub(crate) fn filed(folder: &str, direction: Direction) -> String {
+    match direction {
+        Direction::Add => format!("The message is in {} now.", defuse_line(folder)),
+        Direction::Remove => format!("The message is no longer in {}.", defuse_line(folder)),
+    }
+}
+
+pub(crate) fn archived() -> String {
+    "The message is no longer in the inbox.".to_string()
+}
+
+pub(crate) fn trashed(direction: Direction) -> String {
+    match direction {
+        Direction::Add => "The message is in the trash.".to_string(),
+        Direction::Remove => "The message is no longer in the trash.".to_string(),
+    }
+}
+
+pub(crate) fn marked(mark: Mark) -> String {
+    format!("The message is marked {}.", mark.name())
+}
+
+/// The files a written message carried, named as they are and inert in the answer.
+fn carried(out: &mut String, attachments: &[String]) {
+    if attachments.is_empty() {
+        return;
+    }
+    let listed: Vec<String> = attachments.iter().map(|name| defuse_line(name)).collect();
+    let _ = write!(out, "\nIt carried: {}", listed.join(", "));
 }
 
 fn summary(message: &MessageSummary) -> String {

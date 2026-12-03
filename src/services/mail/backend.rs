@@ -12,8 +12,15 @@
 //!
 //! Search words that a backend's own filtering would leave empty are refused, never sent as a
 //! search for all mail.
+//!
+//! A write that the provider may have accepted before the transport failed is reported as
+//! unconfirmed rather than failed, so a person is never told a message did not go when it may have.
+//! A write is retried only where the provider refused it before accepting it.
 
 use async_trait::async_trait;
+use strum::{EnumIter, IntoEnumIterator, IntoStaticStr};
+
+pub(crate) use super::mime::{Outgoing, OutgoingAttachment};
 
 /// One message as a listing shows it.
 #[derive(Debug, Clone)]
@@ -60,6 +67,65 @@ pub(crate) struct Folder {
     /// One of the folders every account has.
     pub standard: bool,
 }
+
+/// What the provider confirmed about a message it accepted.
+#[derive(Debug, Clone)]
+pub(crate) struct Sent {
+    /// Where the provider filed it, by the provider's own name; `None` when it names no place.
+    pub location: Option<String>,
+}
+
+/// Whether an action puts something in a place or takes it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum Direction {
+    Add,
+    Remove,
+}
+
+/// The state `mark` sets on one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum Mark {
+    Read,
+    Unread,
+    Starred,
+    Unstarred,
+}
+
+/// A closed set of names one argument can carry.
+pub(crate) trait Named: Sized {
+    /// The value `name` spells, without regard to case.
+    fn parse(name: &str) -> Option<Self>;
+    /// Every name, in the order the tool lists them.
+    fn names() -> Vec<&'static str>;
+}
+
+// Implements [`Named`] for an enum whose `name` is its `Into` conversion.
+macro_rules! names {
+    ($enum:ident) => {
+        impl Named for $enum {
+            fn parse(name: &str) -> Option<Self> {
+                Self::iter().find(|value| value.name().eq_ignore_ascii_case(name))
+            }
+
+            fn names() -> Vec<&'static str> {
+                Self::iter().map(Self::name).collect()
+            }
+        }
+
+        impl $enum {
+            pub(crate) fn name(self) -> &'static str {
+                self.into()
+            }
+        }
+    };
+}
+
+names!(Direction);
+names!(Mark);
+
+pub(crate) use names;
 
 /// The folders an account has.
 #[derive(Debug, Clone)]
@@ -139,16 +205,22 @@ pub(crate) struct MailQuery {
 
 /// What a backend is told about the account it acts for.
 ///
-/// `address` is for a backend that keys its own store by the account's address; the shipped Gmail
-/// backend does not. `credential` is what the backend presents to the provider, in whatever form
-/// the provider's backend expects.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the shipped backend does not read the address")
-)]
+/// `address` is the account's own address, which a backend keys its own store by or matches a
+/// message's `From` against. `credential` is what the backend presents to the provider, in whatever
+/// form the provider's backend expects.
 pub(crate) struct AccountContext<'a> {
     pub address: &'a str,
     pub credential: &'a str,
+}
+
+impl<'a> AccountContext<'a> {
+    /// What one backend call acts for.
+    pub(crate) fn new(address: &'a str, credential: &'a str) -> Self {
+        Self {
+            address,
+            credential,
+        }
+    }
 }
 
 /// One attachment's bytes, exactly as the sender sent them.
@@ -166,6 +238,10 @@ pub(crate) enum BackendError {
     Gone,
     /// The provider no longer accepts the credential.
     Credential,
+    /// A change the provider may have applied before the transport failed, with the reason.
+    Unconfirmed(String),
+    /// The provider refuses a message of this size, stating the limit it applies in bytes.
+    TooLarge(u64),
     /// Anything else, worded as the answer a person reads; a reason taken from the provider keeps
     /// the provider's words.
     Failed(String),
@@ -200,6 +276,81 @@ pub(crate) trait MailBackend: Send + Sync {
         account: &AccountContext<'_>,
         handle: &str,
     ) -> Result<Attachment, BackendError>;
+
+    /// Send one message.
+    async fn send(
+        &self,
+        account: &AccountContext<'_>,
+        message: &Outgoing,
+    ) -> Result<Sent, BackendError>;
+
+    /// The message one draft holds, or the refusal that says it carries something this tool cannot
+    /// read back.
+    async fn draft(
+        &self,
+        account: &AccountContext<'_>,
+        draft: &str,
+    ) -> Result<Outgoing, BackendError>;
+
+    /// Store `message` as a draft, replacing the one `draft` names or creating one when it is
+    /// `None`, and return the draft's opaque identifier.
+    async fn save_draft(
+        &self,
+        account: &AccountContext<'_>,
+        draft: Option<&str>,
+        message: &Outgoing,
+    ) -> Result<String, BackendError>;
+
+    /// Send the draft and remove it from the drafts.
+    async fn send_draft(
+        &self,
+        account: &AccountContext<'_>,
+        draft: &str,
+    ) -> Result<Sent, BackendError>;
+
+    /// Remove the draft without sending it.
+    async fn discard_draft(
+        &self,
+        account: &AccountContext<'_>,
+        draft: &str,
+    ) -> Result<(), BackendError>;
+
+    /// Put the message in `folder`, or take it out of it. A folder the account does not have is an
+    /// error, never a new folder.
+    async fn file(
+        &self,
+        account: &AccountContext<'_>,
+        message: &str,
+        folder: &str,
+        direction: Direction,
+    ) -> Result<(), BackendError>;
+
+    /// Remove the message from the account's inbox.
+    async fn archive(
+        &self,
+        account: &AccountContext<'_>,
+        message: &str,
+    ) -> Result<(), BackendError>;
+
+    /// Put the message in the account's trash, or take it out of it.
+    async fn trash(
+        &self,
+        account: &AccountContext<'_>,
+        message: &str,
+        direction: Direction,
+    ) -> Result<(), BackendError>;
+
+    /// Set the message's state.
+    async fn mark(
+        &self,
+        account: &AccountContext<'_>,
+        message: &str,
+        mark: Mark,
+    ) -> Result<(), BackendError>;
+
+    /// The largest message the provider accepts, in bytes, when it states a limit; `None` states
+    /// none, so a file the caller names is read whatever its size.
+    fn message_limit(&self) -> Option<u64>;
 }
 
 /// Whether `haystack` contains `needle`, ignoring case.

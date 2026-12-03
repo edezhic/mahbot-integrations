@@ -1,12 +1,17 @@
-//! Writing a produced file into the directory the host named.
+//! Writing a produced file into the directory the host named, and reading a file the caller named
+//! inside it.
 //!
 //! A name is the package's own making, derived from the attachment's name where there is one and
 //! made unique within the directory, so concurrent calls never collide and a name from a message
 //! never becomes a path.
+//!
+//! A file the caller sends is named inside that directory: by an absolute path inside it, or by a
+//! path relative to it. Nothing outside it is read, a symlink in any part of the path is refused,
+//! and so is anything that is not a regular file.
 
 use crate::services::defuse::disguises;
 use anyhow::Context as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::io::AsyncWriteExt as _;
 
 const MAX_STEM_BYTES: usize = 80;
@@ -71,19 +76,143 @@ pub(crate) fn marker(path: &Path) -> anyhow::Result<String> {
     Ok(format!("[FILE:{shown}]"))
 }
 
-/// The directory files are written into, refused when it is a symlink or not a directory. The
-/// directory is absolute.
+/// The directory files are written into and read from, refused when it is a symlink or not a
+/// directory. The directory is absolute.
 async fn checked_dir(dir: &Path) -> anyhow::Result<PathBuf> {
     let metadata = tokio::fs::symlink_metadata(dir)
         .await
-        .with_context(|| format!("the output directory {} is not readable", dir.display()))?;
+        .with_context(|| format!("The host's directory {} is not readable", dir.display()))?;
     if metadata.file_type().is_symlink() {
-        anyhow::bail!("the output directory {} is a symlink", dir.display());
+        anyhow::bail!("The host's directory {} is a symlink", dir.display());
     }
     if !metadata.is_dir() {
-        anyhow::bail!("the output directory {} is not a directory", dir.display());
+        anyhow::bail!("The host's directory {} is not a directory", dir.display());
     }
     Ok(dir.to_path_buf())
+}
+
+/// A byte count as a person reads it: megabytes to one decimal place, or bytes below one megabyte.
+pub(crate) fn bytes_label(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes < MIB {
+        return format!("{bytes} bytes");
+    }
+    let mut whole = bytes / MIB;
+    let mut tenths = (bytes % MIB * 10 + MIB / 2) / MIB;
+    if tenths == 10 {
+        whole += 1;
+        tenths = 0;
+    }
+    if tenths == 0 {
+        format!("{whole} MB")
+    } else {
+        format!("{whole}.{tenths} MB")
+    }
+}
+
+/// The bytes of the file `name` names inside `dir`, with the file's own name, or the answer that
+/// refuses it.
+///
+/// `name` is an absolute path inside `dir` or a path relative to it. A path that resolves outside,
+/// a symlink in any part of it, and anything that is not a regular file are refused. `limit` is the
+/// largest message the provider accepts and `used` the bytes of it the files already read take; a
+/// file whose bytes cannot fit in what is left of that message, once base64 encoded, is refused
+/// before it is read. The provider's limit covers the whole message, so a file that passes this
+/// check may still be refused with the limit the provider states. The checks and the read are
+/// separate steps, so a file replaced between them is read as it is then.
+pub(crate) async fn read_inside(
+    dir: &Path,
+    name: &str,
+    limit: Option<u64>,
+    used: u64,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    let dir = normalize(&checked_dir(dir).await?);
+    let named = Path::new(name);
+    let candidate = normalize(&if named.is_absolute() {
+        named.to_path_buf()
+    } else {
+        dir.join(named)
+    });
+    let Ok(inside) = candidate.strip_prefix(&dir) else {
+        anyhow::bail!(
+            "The file {} is not inside the host's directory.",
+            shown(name)
+        );
+    };
+    let parts: Vec<&std::ffi::OsStr> = inside.iter().collect();
+    let Some((file_name, parents)) = parts.split_last() else {
+        anyhow::bail!("The file {} is not a regular file.", shown(name));
+    };
+    let mut path = dir.clone();
+    for parent in parents {
+        path.push(parent);
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                anyhow::bail!(
+                    "The file {} is not inside a directory of the host's directory.",
+                    shown(name)
+                );
+            }
+            Err(_) => return Err(unreadable(name)),
+        }
+    }
+    path.push(file_name);
+    let metadata = tokio::fs::symlink_metadata(&path)
+        .await
+        .map_err(|_| unreadable(name))?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "The file {} is a symlink; a file to send is a regular file inside the host's directory.",
+            shown(name)
+        );
+    }
+    if !metadata.is_file() {
+        anyhow::bail!("The file {} is not a regular file.", shown(name));
+    }
+    // Base64 grows a file by a third, so a file this size cannot fit in what is left of a message
+    // of `limit` bytes.
+    if let Some(limit) = limit
+        && !fits(used.saturating_add(metadata.len()), limit)
+    {
+        anyhow::bail!(
+            "The file {} cannot fit in the {} message the provider accepts.",
+            shown(name),
+            bytes_label(limit)
+        );
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|_| unreadable(name))?;
+    let file_name = file_name.to_string_lossy().into_owned();
+    Ok((file_name, bytes))
+}
+
+/// Whether `bytes` fit in a message of `limit` bytes once base64 has grown them by a third.
+fn fits(bytes: u64, limit: u64) -> bool {
+    bytes.saturating_mul(4) / 3 <= limit
+}
+
+fn unreadable(name: &str) -> anyhow::Error {
+    anyhow::anyhow!("The file {} cannot be read.", shown(name))
+}
+
+/// The name as the answer shows it, with a line break or a marker bracket made inert.
+fn shown(name: &str) -> String {
+    super::defuse::defuse_line(name)
+}
+
+/// `path` with its `.` and `..` components resolved without touching the filesystem.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn safe_name(name: &str) -> String {
@@ -148,8 +277,15 @@ fn split_name(name: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{marker, safe_name, split_name, write_unique};
+    use super::{bytes_label, marker, safe_name, split_name, write_unique};
     use std::path::Path;
+
+    #[test]
+    fn a_byte_count_reads_as_a_person_says_it() {
+        assert_eq!(bytes_label(512), "512 bytes");
+        assert_eq!(bytes_label(35 * 1024 * 1024), "35 MB");
+        assert_eq!(bytes_label(35_840_000), "34.2 MB");
+    }
 
     #[test]
     fn a_path_the_marker_cannot_carry_is_refused() {

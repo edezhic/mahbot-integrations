@@ -15,6 +15,18 @@ pub(crate) fn decode(bytes: &[u8], charset: Option<&str>) -> String {
     text.into_owned()
 }
 
+/// Decode `bytes` in `charset` exactly, or answer `None` when they are not text in it: a body this
+/// tool cannot decode is a refusal rather than text with replacement characters in it. A charset
+/// that names nothing this build knows is one it cannot decode.
+pub(crate) fn decode_exact(bytes: &[u8], charset: Option<&str>) -> Option<String> {
+    let Some(label) = charset else {
+        return std::str::from_utf8(bytes).ok().map(str::to_string);
+    };
+    let encoding = Encoding::for_label(label.trim().as_bytes())?;
+    let (text, _, had_errors) = encoding.decode(bytes);
+    (!had_errors).then(|| text.into_owned())
+}
+
 /// The text an HTML body carries: tags dropped, block boundaries as line breaks, entities decoded,
 /// blank runs collapsed.
 pub(crate) fn html_to_text(html: &str) -> String {

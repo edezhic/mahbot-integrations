@@ -1,7 +1,10 @@
-//! The mail service: one tool that reads a person's mail through the accounts its host holds.
+//! The mail service: one tool that reads and writes a person's mail through the accounts its host
+//! holds.
 //!
 //! Each action acts for one account, identified by its provider and the address a person recognizes
 //! it by; the actions and their arguments are described by the reference text a host advertises.
+//! The reading actions and their arguments are fixed; `accounts` is the one answer that grows with
+//! what an account's grant covers.
 
 mod actions;
 mod backend;
@@ -12,11 +15,13 @@ mod fake;
 mod gmail;
 #[cfg(test)]
 mod harness;
+mod mime;
 mod render;
 #[cfg(test)]
 mod tests;
+mod write;
 
-use self::actions::{Action, Arguments, DEFAULT_LIMIT, MAX_LIMIT};
+use self::actions::{Action, Arguments, DEFAULT_LIMIT, MAX_LIMIT, given};
 use self::backend::{AccountContext, BackendError, MailBackend, MailQuery};
 use crate::services::authorize::{self, Authorization, Engine, Revocation};
 use crate::services::contract::{
@@ -26,7 +31,7 @@ use crate::services::contract::{
 use crate::services::defuse::defuse_line;
 use crate::services::provider::{Permission, ProviderProfile, google};
 use crate::services::token::{TokenError, Tokens};
-use crate::services::{budget, files};
+use crate::services::{budget, files, text};
 use anyhow::Context as _;
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +43,10 @@ use std::time::Duration;
 const NO_ACCOUNT: &str = "There is no mail account.";
 /// What an account has not done when an action needs a permission it does not carry.
 const NO_PERMISSION: &str = "has not granted the mail permission";
+/// What an account whose grant covers reading and writing reads.
+const FULL_GRANT: &str = "is usable for reading and writing";
+/// What an account has granted when it may read but not write.
+const READING_ONLY: &str = "is usable for reading only; authorize it again to allow writing";
 /// The remedy an account needs when its credential is refused.
 const NEEDS_AUTHORIZATION: &str = "needs to be authorized again";
 
@@ -113,8 +122,8 @@ impl MailService {
 
     /// Answer one call, within the host's byte budget. A request the tool does not have is
     /// answered; arguments that do not match its schema are an error.
-    pub async fn call(&self, arguments: &serde_json::Value) -> anyhow::Result<String> {
-        let arguments: Arguments = Arguments::deserialize(arguments)
+    pub async fn call(&self, supplied: &serde_json::Value) -> anyhow::Result<String> {
+        let arguments: Arguments = Arguments::deserialize(supplied)
             .context("the mail tool's arguments do not match its schema")?;
         let Some(action) = Action::parse(&arguments.action) else {
             return Ok(format!(
@@ -123,30 +132,50 @@ impl MailService {
                 Action::names()
             ));
         };
+        if let Some(stray) = given(supplied).find(|name| !action.takes(name)) {
+            return Ok(format!(
+                "The `{}` action does not take `{stray}`.",
+                action.name()
+            ));
+        }
         tracing::debug!(action = action.name(), "mail action");
+        let act = action.act(&arguments);
         let mut written = None;
         let answer = match action {
             Action::Accounts => self.accounts_answer().await?,
             Action::Forget => self.forget(&arguments).await?,
             Action::Default => self.set_default(&arguments).await?,
-            Action::Folders => self.folders(&arguments).await?,
-            Action::List => self.listing(&arguments, Action::List).await?,
-            Action::Search => self.listing(&arguments, Action::Search).await?,
-            Action::Read => self.read(&arguments).await?,
-            Action::Thread => self.thread(&arguments).await?,
+            Action::Folders => self.folders(&arguments, act).await?,
+            Action::List => self.listing(&arguments, Action::List, act).await?,
+            Action::Search => self.listing(&arguments, Action::Search, act).await?,
+            Action::Read => self.read(&arguments, act).await?,
+            Action::Thread => self.thread(&arguments, act).await?,
             Action::Attachment => {
-                let (answer, path) = self.attachment(&arguments).await?;
+                let (answer, path) = self.attachment(&arguments, act).await?;
                 written = path;
                 answer
             }
+            Action::Send => self.send(&arguments, act).await?,
+            Action::Reply => self.reply(&arguments, act).await?,
+            Action::Forward => self.forward(&arguments, act).await?,
+            Action::Draft => self.draft(&arguments, supplied, act).await?,
+            Action::Move => self.move_message(&arguments, act).await?,
+            Action::Archive => self.archive(&arguments, act).await?,
+            Action::Trash => self.trash(&arguments, act).await?,
+            Action::Mark => self.mark(&arguments, act).await?,
         };
-        match budget::within_budget(&self.output, "mail-answer.txt", answer, self.budget).await {
+        // A call that may have changed something keeps its answer when the budget cannot be met: a
+        // change the provider accepted must never be reported as a failure.
+        match budget::within_budget(&self.output, "mail-answer.txt", &answer, self.budget).await {
             Ok(answer) => Ok(answer),
             Err(error) => {
                 if let Some(path) = written {
                     let _ = tokio::fs::remove_file(path).await;
                 }
-                Err(error)
+                match act {
+                    Act::Reads => Err(error),
+                    Act::Sends | Act::Changes => Ok(undelivered(&answer, self.budget)),
+                }
             }
         }
     }
@@ -231,7 +260,7 @@ impl MailService {
                 defuse_line(&account.address),
                 defuse_line(&account.provider)
             );
-            match self.unusable_reason(account) {
+            match self.coverage(account) {
                 Some(reason) => {
                     let _ = write!(line, " — {reason}");
                 }
@@ -292,29 +321,22 @@ impl MailService {
         ))
     }
 
-    async fn folders(&self, arguments: &Arguments) -> anyhow::Result<String> {
-        Ok(
-            match self
-                .dispatch(
-                    arguments,
-                    Action::Folders,
-                    |backend, address, access| async move {
-                        let context = AccountContext {
-                            address: &address,
-                            credential: &access,
-                        };
-                        backend.folders(&context).await
-                    },
-                )
-                .await?
-            {
-                Outcome::Value(folders) => render::folders(&folders),
-                Outcome::Answer(answer) => answer,
-            },
-        )
+    async fn folders(&self, arguments: &Arguments, act: Act) -> anyhow::Result<String> {
+        let answer = self
+            .dispatch(arguments, act, |backend, address, access| async move {
+                let context = AccountContext::new(&address, &access);
+                backend.folders(&context).await
+            })
+            .await?;
+        Ok(answer.rendered(|folders| render::folders(&folders)))
     }
 
-    async fn listing(&self, arguments: &Arguments, action: Action) -> anyhow::Result<String> {
+    async fn listing(
+        &self,
+        arguments: &Arguments,
+        action: Action,
+        act: Act,
+    ) -> anyhow::Result<String> {
         let search = action == Action::Search;
         let words = named(arguments.words.as_ref());
         if !search && words.is_some() {
@@ -355,93 +377,72 @@ impl MailService {
             limit: arguments.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
             continuation: issued(arguments.continuation.as_ref()),
         };
-        Ok(
-            match self
-                .dispatch(arguments, action, |backend, address, access| {
-                    let query = query.clone();
-                    async move {
-                        let context = AccountContext {
-                            address: &address,
-                            credential: &access,
-                        };
-                        backend.list(&context, &query).await
-                    }
-                })
-                .await?
-            {
-                Outcome::Value(page) => render::page(
-                    if search {
-                        "Search results:"
-                    } else {
-                        "Newest messages:"
-                    },
-                    &page,
-                ),
-                Outcome::Answer(answer) => answer,
-            },
-        )
+        let answer = self
+            .dispatch(arguments, act, |backend, address, access| {
+                let query = query.clone();
+                async move {
+                    let context = AccountContext::new(&address, &access);
+                    backend.list(&context, &query).await
+                }
+            })
+            .await?;
+        Ok(answer.rendered(|page| {
+            render::page(
+                if search {
+                    "Search results:"
+                } else {
+                    "Newest messages:"
+                },
+                &page,
+            )
+        }))
     }
 
-    async fn read(&self, arguments: &Arguments) -> anyhow::Result<String> {
+    async fn read(&self, arguments: &Arguments, act: Act) -> anyhow::Result<String> {
         let Some(message) = issued(arguments.message.as_ref()) else {
             return Ok("Name the message to read.".to_string());
         };
-        Ok(
-            match self
-                .dispatch(arguments, Action::Read, |backend, address, access| {
-                    let message = message.clone();
-                    async move {
-                        let context = AccountContext {
-                            address: &address,
-                            credential: &access,
-                        };
-                        backend.read(&context, &message).await
-                    }
-                })
-                .await?
-            {
-                Outcome::Value(message) => render::message(&message),
-                Outcome::Answer(answer) => answer,
-            },
-        )
+        let answer = self
+            .dispatch(arguments, act, |backend, address, access| {
+                let message = message.clone();
+                async move {
+                    let context = AccountContext::new(&address, &access);
+                    backend.read(&context, &message).await
+                }
+            })
+            .await?;
+        Ok(answer.rendered(|message| render::message(&message)))
     }
 
-    async fn thread(&self, arguments: &Arguments) -> anyhow::Result<String> {
+    async fn thread(&self, arguments: &Arguments, act: Act) -> anyhow::Result<String> {
         let Some(thread) = issued(arguments.thread.as_ref()) else {
             return Ok("Name the conversation to read.".to_string());
         };
-        Ok(
-            match self
-                .dispatch(arguments, Action::Thread, |backend, address, access| {
-                    let thread = thread.clone();
-                    async move {
-                        let context = AccountContext {
-                            address: &address,
-                            credential: &access,
-                        };
-                        backend.thread(&context, &thread).await
-                    }
-                })
-                .await?
-            {
-                Outcome::Value(conversation) => render::thread(&thread, &conversation),
-                Outcome::Answer(answer) => answer,
-            },
-        )
+        let answer = self
+            .dispatch(arguments, act, |backend, address, access| {
+                let thread = thread.clone();
+                async move {
+                    let context = AccountContext::new(&address, &access);
+                    backend.thread(&context, &thread).await
+                }
+            })
+            .await?;
+        Ok(answer.rendered(|conversation| render::thread(&thread, &conversation)))
     }
 
-    async fn attachment(&self, arguments: &Arguments) -> anyhow::Result<(String, Option<PathBuf>)> {
+    async fn attachment(
+        &self,
+        arguments: &Arguments,
+        act: Act,
+    ) -> anyhow::Result<(String, Option<PathBuf>)> {
         let Some(handle) = issued(arguments.handle.as_ref()) else {
             return Ok(("Name the attachment to save.".to_string(), None));
         };
         let attachment = match self
-            .dispatch(arguments, Action::Attachment, |backend, address, access| {
+            .dispatch(arguments, act, |backend, address, access| {
                 let handle = handle.clone();
                 async move {
-                    let context = AccountContext {
-                        address: &address,
-                        credential: &access,
-                    };
+                    let context = AccountContext::new(&address, &access);
                     backend.attachment(&context, &handle).await
                 }
             })
@@ -464,19 +465,19 @@ impl MailService {
     async fn dispatch<T, F, Fut>(
         &self,
         arguments: &Arguments,
-        action: Action,
+        act: Act,
         call: F,
     ) -> anyhow::Result<Outcome<T>>
     where
         F: Fn(Arc<dyn MailBackend>, String, String) -> Fut,
         Fut: std::future::Future<Output = Result<T, BackendError>> + Send,
     {
-        let (account, provider) = match self.ready(arguments, action).await? {
+        let (account, provider) = match self.ready(arguments, act).await? {
             Ready::Open { account, provider } => (account, provider),
             Ready::Answer(answer) => return Ok(Outcome::Answer(answer)),
         };
         let backend = provider.backend.clone();
-        let result = retrying(provider, &account, |access| {
+        let result = retrying(provider, &account, act, |access| {
             call(backend.clone(), account.address.clone(), access)
         })
         .await;
@@ -514,11 +515,7 @@ impl MailService {
     }
 
     /// The account one action acts for, ready to work with, or the answer that stops the action.
-    async fn ready<'a>(
-        &'a self,
-        arguments: &Arguments,
-        action: Action,
-    ) -> anyhow::Result<Ready<'a>> {
+    async fn ready<'a>(&'a self, arguments: &Arguments, act: Act) -> anyhow::Result<Ready<'a>> {
         let mut account = match self.choose(arguments).await? {
             Choice::Account(account) => account,
             Choice::Ask(answer) => return Ok(Ready::Answer(answer)),
@@ -557,14 +554,18 @@ impl MailService {
                 }
             }
         }
-        if let Some(permission) = action.permission()
-            && !account.credentials.granted.is_empty()
+        let permission = act.permission();
+        if !account.credentials.granted.is_empty()
             && !provider
                 .engine
                 .profile
                 .grants(&account.credentials.granted, permission)
         {
-            return Ok(Ready::Answer(no_permission(&account)));
+            let reading = provider
+                .engine
+                .profile
+                .grants(&account.credentials.granted, Permission::MailRead);
+            return Ok(Ready::Answer(no_permission(&account, reading)));
         }
         match provider.tokens.access(&account, false).await {
             Ok(account) => Ok(Ready::Open { account, provider }),
@@ -598,20 +599,30 @@ impl MailService {
         Ok(provider)
     }
 
-    /// Why `accounts` reports the account as unusable: what [`Self::provider`] says, or the
-    /// permission every mail action needs and this account has not granted.
-    fn unusable_reason(&self, account: &AccountRecord) -> Option<String> {
+    /// What `accounts` reports of the account's grant: what [`Self::provider`] says, or what the
+    /// permissions the account has granted cover. `None` is an account whose grant is not
+    /// recorded.
+    fn coverage(&self, account: &AccountRecord) -> Option<String> {
         match self.provider(account) {
             Err(reason) => Some(reason),
             Ok(provider) => {
                 if account.credentials.granted.is_empty() {
                     return None;
                 }
-                (!provider
-                    .engine
-                    .profile
-                    .grants(&account.credentials.granted, Permission::MailRead))
-                .then(|| NO_PERMISSION.to_string())
+                let grants = |permission| {
+                    provider
+                        .engine
+                        .profile
+                        .grants(&account.credentials.granted, permission)
+                };
+                if !grants(Permission::MailRead) {
+                    return Some(NO_PERMISSION.to_string());
+                }
+                Some(if grants(Permission::MailWrite) {
+                    FULL_GRANT.to_string()
+                } else {
+                    READING_ONLY.to_string()
+                })
             }
         }
     }
@@ -621,6 +632,7 @@ impl MailService {
 async fn retrying<T, F, Fut>(
     provider: &Provider,
     account: &AccountRecord,
+    act: Act,
     call: F,
 ) -> Result<T, RetryError>
 where
@@ -630,7 +642,7 @@ where
     match call(account.credentials.access.clone()).await {
         Err(BackendError::Credential) => {}
         other => {
-            return other.map_err(|error| RetryError::Answer(backend_answer(account, error)));
+            return other.map_err(|error| RetryError::Answer(backend_answer(account, act, error)));
         }
     }
     let refreshed = match provider.tokens.access(account, true).await {
@@ -645,24 +657,77 @@ where
             provider.tokens.refuse(&refreshed).await;
             Err(RetryError::Answer(needs_authorization(account)))
         }
-        other => other.map_err(|error| RetryError::Answer(backend_answer(account, error))),
+        other => other.map_err(|error| RetryError::Answer(backend_answer(account, act, error))),
     }
 }
 
-fn backend_answer(account: &AccountRecord, error: BackendError) -> String {
+fn backend_answer(account: &AccountRecord, act: Act, error: BackendError) -> String {
     match error {
-        BackendError::Permission => no_permission(account),
+        BackendError::Permission => refused(account, act),
         BackendError::Gone => "The provider no longer has what this action names.".to_string(),
         BackendError::Credential => needs_authorization(account),
+        BackendError::Unconfirmed(reason) => unconfirmed(act, &reason),
+        BackendError::TooLarge(limit) => format!(
+            "The provider will not accept the message for its size: it states a limit of {}.",
+            files::bytes_label(limit)
+        ),
         BackendError::Failed(reason) => defuse_line(&reason),
     }
 }
 
-fn no_permission(account: &AccountRecord) -> String {
+/// The answer a write keeps when the whole of it cannot be written: what happened, and — where the
+/// host's budget holds it — that the answer could not be written. A write's answer opens with the
+/// fact that it happened, so its first line is what the caller must not lose.
+fn undelivered(answer: &str, budget: usize) -> String {
+    let fact = answer.lines().next().unwrap_or_default();
+    let notice = format!("{fact} The answer could not be written.");
+    if notice.len() <= budget {
+        notice
+    } else {
+        text::truncate_bytes(fact, budget).to_string()
+    }
+}
+
+/// What a call the provider did not confirm reads: a message may have gone, so it must not be
+/// reported as failed, and a change may have been applied. A read is never unconfirmed, so it
+/// reads as the failure it is.
+fn unconfirmed(act: Act, reason: &str) -> String {
+    let reason = defuse_line(reason);
+    match act {
+        Act::Sends => format!(
+            "The provider did not confirm that the message was sent: {}. It may have been sent; \
+             check the account's sent mail before sending it again.",
+            reason.trim_end_matches('.')
+        ),
+        Act::Changes => format!(
+            "The provider did not confirm the change: {}. It may have been applied.",
+            reason.trim_end_matches('.')
+        ),
+        Act::Reads => reason,
+    }
+}
+
+/// The answer a provider refusal reads: a read was refused as a permission the grant does not carry,
+/// and a send or a change may have been refused for the same reason, which only a new authorization
+/// restores.
+fn refused(account: &AccountRecord, act: Act) -> String {
+    let refused = match act {
+        Act::Reads => return no_permission(account, false),
+        Act::Sends => "message",
+        Act::Changes => "change",
+    };
     format!(
-        "The account {} {NO_PERMISSION}.",
+        "The provider refused the {refused} as one the account's grant does not cover; authorize the \
+         account {} again to allow writing.",
         defuse_line(&account.address)
     )
+}
+
+/// The answer an account whose grant does not cover the action reads; `reading` says whether it may
+/// read, so that the remedy is named only where there is one.
+fn no_permission(account: &AccountRecord, reading: bool) -> String {
+    let state = if reading { READING_ONLY } else { NO_PERMISSION };
+    format!("The account {} {state}.", defuse_line(&account.address))
 }
 
 fn needs_authorization(account: &AccountRecord) -> String {
@@ -680,6 +745,37 @@ enum Choice {
 enum Outcome<T> {
     Value(T),
     Answer(String),
+}
+
+impl<T> Outcome<T> {
+    /// The answer a call returns: the value rendered, or the answer the call produced instead.
+    fn rendered(self, render: impl FnOnce(T) -> String) -> String {
+        match self {
+            Self::Value(value) => render(value),
+            Self::Answer(answer) => answer,
+        }
+    }
+}
+
+/// What one call does: whether it only reads, sends a message that may have gone, or changes
+/// something that may have been applied.
+#[derive(Clone, Copy)]
+enum Act {
+    /// Reads only; nothing can have been applied.
+    Reads,
+    /// Sends a message that may have gone.
+    Sends,
+    /// Changes the account in a way that may have been applied.
+    Changes,
+}
+
+impl Act {
+    fn permission(self) -> Permission {
+        match self {
+            Self::Reads => Permission::MailRead,
+            Self::Sends | Self::Changes => Permission::MailWrite,
+        }
+    }
 }
 
 enum Ready<'a> {

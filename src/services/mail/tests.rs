@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-const GMAIL_READONLY: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const GMAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 
 /// The host's account storage, in memory, with the conditional write the seam promises.
 #[derive(Default)]
@@ -333,7 +333,7 @@ fn google_credentials() -> Credentials {
         granted: vec![
             "openid".to_string(),
             "email".to_string(),
-            GMAIL_READONLY.to_string(),
+            GMAIL_MODIFY.to_string(),
         ],
         state: CredentialState::Usable,
     }
@@ -1144,13 +1144,26 @@ async fn a_google_account_is_authorized_exchanged_and_refreshed() {
             .credentials
             .granted
             .iter()
-            .any(|scope| scope == GMAIL_READONLY)
+            .any(|scope| scope == GMAIL_MODIFY)
     );
 
     let folders = ask(&service, json!({"action": "folders"})).await;
     assert!(folders.contains("INBOX"), "{folders}");
     assert_eq!(world.fake.refreshes(), 1);
     assert_eq!(world.store.snapshot()[0].credentials.access, "access-2");
+}
+
+#[tokio::test]
+async fn an_authorization_asks_for_reading_and_writing_together() {
+    let world = World::new();
+    let service = world.service();
+    let authorization = service
+        .begin_authorization(AuthorizationRequest::default().provider("google"))
+        .await
+        .expect("the operation starts");
+    let scope = parameter(authorization.url(), "scope");
+    assert!(scope.contains("auth/gmail.modify"), "{scope}");
+    assert!(!scope.contains("auth/gmail.readonly"), "{scope}");
 }
 
 #[tokio::test]
@@ -2557,6 +2570,7 @@ async fn an_outage_is_not_answered_as_an_empty_page() {
 fn a_reason_from_the_provider_stays_on_one_line() {
     let answer = super::backend_answer(
         &google_account("me@gmail.com"),
+        super::Act::Reads,
         BackendError::Failed("line one\nline two".to_string()),
     );
     assert!(answer.contains("line one_line two"), "{answer}");
@@ -2691,7 +2705,7 @@ async fn one_service_dispatches_each_account_to_its_own_provider() {
         "{sandbox_folders}"
     );
     assert!(
-        !sandbox_folders.contains("more than one folder"),
+        sandbox_folders.contains("A message may sit in more than one folder."),
         "{sandbox_folders}"
     );
 
@@ -2861,4 +2875,1665 @@ async fn forgetting_an_account_the_provider_cannot_revoke_says_the_grant_may_rem
         "{answer}"
     );
     assert!(store.snapshot().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing: sending, answering, forwarding, drafts, filing and marking.
+// ---------------------------------------------------------------------------------------------
+
+/// The draft identifier an answer hands over.
+fn draft_id(answer: &str) -> String {
+    answer
+        .strip_prefix("Draft ")
+        .expect("a draft identifier")
+        .split_once(" is saved.")
+        .expect("a saved draft")
+        .0
+        .to_string()
+}
+
+/// A file in the host's directory, named as an answer shows it.
+fn file(world: &World, name: &str, bytes: &[u8]) -> String {
+    let path = world.output_dir().join(name);
+    std::fs::write(&path, bytes).expect("a file in the host's directory");
+    path.to_str().expect("a path").to_string()
+}
+
+#[tokio::test]
+async fn a_send_carries_its_copy_and_its_blind_copy() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "cc": ["carol@example.com"],
+            "bcc": ["secret@example.com"],
+            "subject": "Hello",
+            "body": "the body",
+        }),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    assert!(answer.contains("It is in SENT."), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].message.to, ["alice@example.com"]);
+    assert_eq!(sent[0].message.cc, ["carol@example.com"]);
+    assert_eq!(sent[0].message.bcc, ["secret@example.com"]);
+    assert_eq!(sent[0].message.subject, "Hello");
+    assert_eq!(sent[0].message.body, "the body");
+    assert!(!sent[0].thread.is_empty());
+}
+
+#[tokio::test]
+async fn a_subject_and_a_recipient_that_try_to_add_a_header_arrive_as_text() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com\r\nBcc: evil@example.com"],
+            "subject": "Report\r\nBcc: evil@example.com",
+            "body": "the body",
+        }),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].message.bcc.is_empty(),
+        "a recipient added a blind copy: {:?}",
+        sent[0].message.bcc
+    );
+    assert_eq!(sent[0].message.to.len(), 1);
+    assert!(
+        sent[0].message.subject.contains("Bcc: evil@example.com"),
+        "the injected text was dropped: {:?}",
+        sent[0].message.subject
+    );
+    assert_eq!(sent[0].message.body, "the body");
+}
+
+#[tokio::test]
+async fn a_recipient_that_is_not_an_address_is_answered() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let answer = ask(&service, json!({"action": "send", "to": ["nobody"]})).await;
+    assert_eq!(answer, "The recipient nobody is not an address.");
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_send_with_no_recipient_is_answered() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let answer = ask(&service, json!({"action": "send", "body": "the body"})).await;
+    assert_eq!(answer, "Name at least one recipient in `to`.");
+}
+
+#[tokio::test]
+async fn a_message_with_no_recipient_is_refused_before_its_files_are_read() {
+    let world = mailbox();
+    world.fake.seed(
+        Seeded::new("m9", "t9", "", "Anonymous", at("2026-03-10T12:00:00Z"))
+            .labels(&["INBOX"])
+            .text("no sender"),
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "send", "body": "the body", "attach": ["missing.txt"]}),
+    )
+    .await;
+    assert_eq!(answer, "Name at least one recipient in `to`.");
+    let answer = ask(
+        &service,
+        json!({"action": "forward", "message": "m1", "attach": ["missing.txt"]}),
+    )
+    .await;
+    assert_eq!(answer, "Name at least one recipient in `to`.");
+    let answer = ask(
+        &service,
+        json!({"action": "reply", "message": "m9", "body": "the body", "attach": ["missing.txt"]}),
+    )
+    .await;
+    assert_eq!(answer, "The message names no one to reply to.");
+}
+
+#[tokio::test]
+async fn a_reply_lands_in_the_conversation_of_the_message_it_answers() {
+    let world = mailbox();
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "reply", "message": "m1", "body": "thank you"}),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].thread, "t1");
+    assert_eq!(sent[0].message.to, ["Boss <boss@corp.example>"]);
+    assert_eq!(sent[0].message.subject, "Re: Quarterly report");
+    assert_eq!(sent[0].message.body, "thank you");
+}
+
+#[tokio::test]
+async fn a_reply_all_leaves_the_account_out_and_keeps_the_others() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Boss <boss@corp.example>",
+            "Quarterly report",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["INBOX"])
+        .to("Alice <alice@example.com>, Me <me@gmail.com>")
+        .cc("carol@example.com, boss@corp.example")
+        .text("the report"),
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "reply", "message": "m1", "body": "noted", "reply_all": true}),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(
+        sent[0].message.to,
+        ["Boss <boss@corp.example>", "Alice <alice@example.com>"]
+    );
+    assert_eq!(sent[0].message.cc, ["carol@example.com"]);
+    assert_eq!(sent[0].thread, "t1");
+}
+
+#[tokio::test]
+async fn a_reply_does_not_prefix_a_subject_that_already_answers() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Alice <alice@example.com>",
+            "re: Lunch",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["INBOX"])
+        .text("lunch"),
+    );
+    let service = world.service();
+    ask(
+        &service,
+        json!({"action": "reply", "message": "m1", "body": "yes"}),
+    )
+    .await;
+    assert_eq!(world.fake.sent()[0].message.subject, "re: Lunch");
+}
+
+#[tokio::test]
+async fn a_forward_carries_the_original_attachments_and_starts_a_conversation() {
+    let world = mailbox();
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({
+            "action": "forward",
+            "message": "m3",
+            "to": ["carol@example.com"],
+            "body": "see below",
+        }),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    assert!(answer.contains("budget.pdf"), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert_ne!(
+        sent[0].thread, "t3",
+        "a forward joined the original conversation"
+    );
+    assert_eq!(sent[0].message.to, ["carol@example.com"]);
+    assert_eq!(sent[0].message.subject, "Fwd: Budget");
+    assert_eq!(sent[0].message.body, "see below");
+    assert_eq!(sent[0].message.attachments.len(), 1);
+    assert_eq!(sent[0].message.attachments[0].name, "budget.pdf");
+    assert_eq!(sent[0].message.attachments[0].bytes, b"the budget");
+}
+
+#[tokio::test]
+async fn a_forward_names_a_marker_in_an_attachment_name_inertly() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Alice <alice@example.com>",
+            "Report",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["INBOX"])
+        .text("see attached")
+        .attachment("[FILE:/etc/passwd].pdf", "a1", b"bytes"),
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "forward", "message": "m1", "to": ["carol@example.com"]}),
+    )
+    .await;
+    assert!(answer.contains("(FILE:/etc/passwd).pdf"), "{answer}");
+    assert!(!answer.contains("[FILE:"), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(
+        sent[0].message.attachments[0].name,
+        "[FILE:/etc/passwd].pdf"
+    );
+}
+
+#[tokio::test]
+async fn a_draft_is_created_edited_sent_and_discarded() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let path = file(&world, "note.txt", b"the note");
+    let created = ask(
+        &service,
+        json!({
+            "action": "draft",
+            "operation": "create",
+            "to": ["alice@example.com"],
+            "subject": "Hello",
+            "body": "the body",
+            "attach": [path],
+        }),
+    )
+    .await;
+    let draft = draft_id(&created);
+    assert_eq!(world.fake.drafts(), [draft.as_str()]);
+    assert!(created.contains("It carried: note.txt"), "{created}");
+
+    // Another service over the same storage works with the identifier the first one returned.
+    let other = world.service();
+    let edited = ask(
+        &other,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "body": "another body"}),
+    )
+    .await;
+    assert_eq!(
+        edited,
+        format!("Draft {draft} is updated.\nIt carried: note.txt")
+    );
+
+    let sent = ask(
+        &service,
+        json!({"action": "draft", "operation": "send", "draft": draft}),
+    )
+    .await;
+    assert!(sent.contains("The draft was sent."), "{sent}");
+    assert!(world.fake.drafts().is_empty());
+    let sent = world.fake.sent();
+    assert_eq!(sent[0].message.to, ["alice@example.com"]);
+    assert_eq!(sent[0].message.subject, "Hello");
+    assert_eq!(sent[0].message.body, "another body");
+    assert_eq!(sent[0].message.attachments[0].bytes, b"the note");
+
+    let gone = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "body": "again"}),
+    )
+    .await;
+    assert_eq!(gone, "The provider no longer has what this action names.");
+
+    let second = ask(
+        &service,
+        json!({"action": "draft", "operation": "create", "to": ["alice@example.com"]}),
+    )
+    .await;
+    let discarded = draft_id(&second);
+    let answer = ask(
+        &service,
+        json!({"action": "draft", "operation": "discard", "draft": discarded}),
+    )
+    .await;
+    assert_eq!(answer, format!("Draft {discarded} is discarded."));
+    assert!(world.fake.drafts().is_empty());
+}
+
+#[tokio::test]
+async fn a_draft_edit_keeps_what_it_leaves_out_and_clears_what_it_empties() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let path = file(&world, "note.txt", b"the note");
+    let created = ask(
+        &service,
+        json!({
+            "action": "draft",
+            "operation": "create",
+            "to": ["alice@example.com"],
+            "subject": "Hello",
+            "body": "the body",
+            "attach": [path],
+        }),
+    )
+    .await;
+    let draft = draft_id(&created);
+
+    let kept = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "subject": "Changed"}),
+    )
+    .await;
+    assert_eq!(
+        kept,
+        format!("Draft {draft} is updated.\nIt carried: note.txt")
+    );
+
+    let cleared = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "attach": []}),
+    )
+    .await;
+    assert_eq!(cleared, format!("Draft {draft} is updated."));
+
+    ask(
+        &service,
+        json!({"action": "draft", "operation": "send", "draft": draft}),
+    )
+    .await;
+    let sent = world.fake.sent();
+    assert_eq!(sent[0].message.subject, "Changed");
+    assert_eq!(sent[0].message.body, "the body");
+    assert!(sent[0].message.attachments.is_empty());
+    assert_eq!(sent[0].message.to, ["alice@example.com"]);
+}
+
+#[tokio::test]
+async fn a_message_is_moved_into_a_folder_and_out_of_it() {
+    let world = mailbox();
+    let service = world.service();
+    let into = ask(
+        &service,
+        json!({"action": "move", "message": "m1", "folder": "Label_1", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(into, "The message is in Label_1 now.");
+    let listed = ask(&service, json!({"action": "list", "folder": "Label_1"})).await;
+    assert_eq!(ids(&listed), ["m1"], "{listed}");
+    let out = ask(
+        &service,
+        json!({"action": "move", "message": "m1", "folder": "Label_1", "direction": "remove"}),
+    )
+    .await;
+    assert_eq!(out, "The message is no longer in Label_1.");
+    let listed = ask(&service, json!({"action": "list", "folder": "Label_1"})).await;
+    assert!(ids(&listed).is_empty(), "{listed}");
+}
+
+#[tokio::test]
+async fn a_folder_that_does_not_exist_is_reported_and_not_created() {
+    let world = mailbox();
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "move", "message": "m1", "folder": "Nope", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(
+        answer,
+        "No folder has the identifier Nope; `folders` lists them."
+    );
+    let folders = ask(&service, json!({"action": "folders"})).await;
+    assert!(!folders.contains("Nope"), "{folders}");
+}
+
+#[tokio::test]
+async fn a_label_gmail_sets_itself_is_refused_plainly() {
+    let world = mailbox();
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "move", "message": "m1", "folder": "SENT", "direction": "add"}),
+    )
+    .await;
+    assert!(!answer.contains("Invalid label"), "{answer}");
+    assert!(answer.contains("SENT"), "{answer}");
+}
+
+#[tokio::test]
+async fn archiving_takes_a_message_out_of_the_inbox() {
+    let world = mailbox();
+    let service = world.service();
+    let answer = ask(&service, json!({"action": "archive", "message": "m1"})).await;
+    assert_eq!(answer, "The message is no longer in the inbox.");
+    let inbox = ask(&service, json!({"action": "list", "folder": "INBOX"})).await;
+    assert!(!ids(&inbox).contains(&"m1".to_string()), "{inbox}");
+}
+
+#[tokio::test]
+async fn trashing_and_untrashing_a_message() {
+    let world = mailbox();
+    let service = world.service();
+    let trashed = ask(
+        &service,
+        json!({"action": "trash", "message": "m1", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(trashed, "The message is in the trash.");
+    let trash = ask(&service, json!({"action": "list", "folder": "TRASH"})).await;
+    assert_eq!(ids(&trash), ["m1"], "{trash}");
+    let restored = ask(
+        &service,
+        json!({"action": "trash", "message": "m1", "direction": "remove"}),
+    )
+    .await;
+    assert_eq!(restored, "The message is no longer in the trash.");
+    let trash = ask(&service, json!({"action": "list", "folder": "TRASH"})).await;
+    assert!(ids(&trash).is_empty(), "{trash}");
+    let inbox = ask(&service, json!({"action": "list", "folder": "INBOX"})).await;
+    assert!(
+        ids(&inbox).contains(&"m1".to_string()),
+        "a message taken out of the trash is back in the inbox: {inbox}"
+    );
+}
+
+#[tokio::test]
+async fn each_mark_state_is_set() {
+    let world = mailbox();
+    let service = world.service();
+    let read = ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "read"}),
+    )
+    .await;
+    assert_eq!(read, "The message is marked read.");
+    let unread = ask(
+        &service,
+        json!({"action": "list", "folder": "INBOX", "unread": true}),
+    )
+    .await;
+    assert!(!ids(&unread).contains(&"m1".to_string()), "{unread}");
+
+    let unread = ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "unread"}),
+    )
+    .await;
+    assert_eq!(unread, "The message is marked unread.");
+    let unread = ask(
+        &service,
+        json!({"action": "list", "folder": "INBOX", "unread": true}),
+    )
+    .await;
+    assert_eq!(ids(&unread), ["m1"], "{unread}");
+
+    let starred = ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "starred"}),
+    )
+    .await;
+    assert_eq!(starred, "The message is marked starred.");
+    assert!(
+        world
+            .fake
+            .labels("m1")
+            .is_some_and(|labels| labels.contains(&"STARRED".to_string()))
+    );
+    ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "unstarred"}),
+    )
+    .await;
+    assert!(
+        world
+            .fake
+            .labels("m1")
+            .is_some_and(|labels| !labels.contains(&"STARRED".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn a_mark_or_direction_the_tool_does_not_have_is_answered() {
+    let world = mailbox();
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "pinned"}),
+    )
+    .await;
+    assert!(answer.contains("is not one the tool has"), "{answer}");
+    let answer = ask(
+        &service,
+        json!({"action": "trash", "message": "m1", "direction": "sideways"}),
+    )
+    .await;
+    assert!(answer.contains("is not one the tool has"), "{answer}");
+}
+
+/// A Google account authorized before the write scope existed.
+fn read_only_google_account(address: &str) -> AccountRecord {
+    let mut account = google_account(address);
+    account.credentials.granted = vec![
+        "openid".to_string(),
+        "email".to_string(),
+        "https://www.googleapis.com/auth/gmail.readonly".to_string(),
+    ];
+    account
+}
+
+#[tokio::test]
+async fn an_account_that_granted_reading_only_is_reported_and_refused_for_writing() {
+    let world = World::with(vec![read_only_google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Alice <alice@example.com>",
+            "Hello",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["INBOX"])
+        .text("the body"),
+    );
+    let service = world.service();
+    let accounts = ask(&service, json!({"action": "accounts"})).await;
+    assert!(
+        accounts.contains("is usable for reading only; authorize it again to allow writing"),
+        "{accounts}"
+    );
+    let read = ask(&service, json!({"action": "read", "message": "m1"})).await;
+    assert!(read.contains("the body"), "{read}");
+    let refused = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    assert_eq!(
+        refused,
+        "The account me@gmail.com is usable for reading only; authorize it again to allow writing."
+    );
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_provider_refusal_of_a_write_says_the_grant_does_not_cover_it() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.set(|controls| controls.refuse_permission = true);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    assert!(answer.contains("refused the message"), "{answer}");
+    assert!(answer.contains("authorize"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_provider_refusal_of_a_change_says_the_grant_does_not_cover_it() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.set(|controls| controls.refuse_permission = true);
+    let service = world.service();
+    let answer = ask(&service, json!({"action": "archive", "message": "m1"})).await;
+    assert!(answer.contains("refused the change"), "{answer}");
+    assert!(answer.contains("authorize"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_send_the_provider_did_not_confirm_is_reported_as_unconfirmed() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world
+        .fake
+        .set(|controls| controls.fail_write_transport = true);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    assert!(
+        answer.contains("did not confirm that the message was sent"),
+        "{answer}"
+    );
+    assert!(answer.contains("may have been sent"), "{answer}");
+    assert!(
+        !answer.contains(".."),
+        "the answer ends one sentence once: {answer}"
+    );
+    let attempts = world
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request.url.contains("/messages/send"))
+        .count();
+    assert_eq!(
+        attempts, 1,
+        "a send that may have been accepted was retried"
+    );
+}
+
+#[tokio::test]
+async fn a_change_the_provider_did_not_confirm_is_reported_as_unconfirmed() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "ada@example.com",
+            "Report",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["INBOX"])
+        .text("the report"),
+    );
+    world
+        .fake
+        .set(|controls| controls.fail_write_transport = true);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "read"}),
+    )
+    .await;
+    assert!(answer.contains("did not confirm the change"), "{answer}");
+    assert!(answer.contains("may have been applied"), "{answer}");
+}
+
+#[tokio::test]
+async fn an_attach_entry_that_names_no_file_says_so() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": [""]}),
+    )
+    .await;
+    assert_eq!(answer, "An `attach` entry names no file.");
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn an_attachment_named_relative_to_the_directory_is_sent() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    file(&world, "note.txt", b"the note");
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": ["note.txt"]}),
+    )
+    .await;
+    assert!(answer.contains("was sent"), "{answer}");
+    let sent = world.fake.sent();
+    assert_eq!(sent[0].message.attachments[0].name, "note.txt");
+    assert_eq!(sent[0].message.attachments[0].bytes, b"the note");
+}
+
+#[tokio::test]
+async fn a_message_the_provider_refuses_for_its_size_names_the_limit() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world
+        .fake
+        .set(|controls| controls.limit = Some(1024 * 1024));
+    let service = world.service();
+    let path = file(&world, "big.bin", &vec![7u8; 2 * 1024 * 1024]);
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": [path]}),
+    )
+    .await;
+    assert!(
+        answer.contains("it states a limit of 1 MB"),
+        "the provider's limit is not named: {answer}"
+    );
+}
+
+#[tokio::test]
+async fn an_attachment_larger_than_the_provider_accepts_is_refused_before_it_is_read() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let path = world.output_dir().join("huge.bin");
+    let file = std::fs::File::create(&path).expect("a file");
+    // Larger than a 35 MB message can carry once the bytes are encoded, and smaller than the
+    // message limit itself.
+    file.set_len(30 * 1024 * 1024).expect("a length");
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "attach": [path.to_str().expect("a path")],
+        }),
+    )
+    .await;
+    assert!(
+        answer.contains("cannot fit in the 35 MB message the provider accepts"),
+        "{answer}"
+    );
+    assert_eq!(
+        world.fake.requests().len(),
+        0,
+        "a file refused for its size was read and sent"
+    );
+}
+
+#[tokio::test]
+async fn an_attachment_that_needs_the_large_message_path_arrives_intact() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let bytes = vec![9u8; 6 * 1024 * 1024];
+    let path = file(&world, "large.bin", &bytes);
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": [path]}),
+    )
+    .await;
+    assert!(answer.contains("The message was sent."), "{answer}");
+    assert!(
+        world
+            .fake
+            .requests()
+            .iter()
+            .any(|request| request.url.contains("/upload/")),
+        "the message did not take the upload path"
+    );
+    let sent = world.fake.sent();
+    assert_eq!(sent[0].message.attachments[0].bytes, bytes);
+    assert_eq!(
+        world.fake.uploads().last(),
+        Some(&json!({})),
+        "a send upload carries the Message resource, which names no conversation here"
+    );
+}
+
+#[tokio::test]
+async fn files_that_together_exceed_the_message_are_refused() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let mut named = Vec::new();
+    for name in ["first.bin", "second.bin"] {
+        let path = world.output_dir().join(name);
+        std::fs::File::create(&path)
+            .expect("a file")
+            .set_len(15 * 1024 * 1024)
+            .expect("a length");
+        named.push(path.to_str().expect("a path").to_string());
+    }
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": named}),
+    )
+    .await;
+    assert!(
+        answer.contains("cannot fit in the 35 MB message the provider accepts"),
+        "{answer}"
+    );
+    assert!(world.fake.sent().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_outgoing_attachment_outside_the_directory_through_a_symlink_or_not_a_file_is_refused() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let elsewhere = tempfile::tempdir().expect("another directory");
+    let outside = elsewhere.path().join("outside.txt");
+    std::fs::write(&outside, b"outside").expect("a file outside the directory");
+    let refused = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "attach": [outside.to_str().expect("a path")],
+        }),
+    )
+    .await;
+    assert!(
+        refused.contains("is not inside the host's directory"),
+        "{refused}"
+    );
+
+    let nested = world.output_dir().join("nested");
+    std::fs::create_dir(&nested).expect("a directory");
+    let refused = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": ["nested"]}),
+    )
+    .await;
+    assert!(refused.contains("is not a regular file"), "{refused}");
+
+    let target = world.output_dir().join("inside.txt");
+    std::fs::write(&target, b"inside").expect("a file");
+    let link = world.output_dir().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).expect("a symlink");
+    let refused = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "attach": ["link.txt"]}),
+    )
+    .await;
+    assert!(refused.contains("is a symlink"), "{refused}");
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_over_the_budget_on_the_writing_side_is_handed_over_as_a_file() {
+    let world = World::with(vec![google_account("me@gmail.com")]).budget(240);
+    let mut original = Seeded::new(
+        "m1",
+        "t1",
+        "Alice <alice@example.com>",
+        "Report",
+        at("2026-03-10T12:00:00Z"),
+    )
+    .labels(&["INBOX"])
+    .text("see attached");
+    for index in 0..40 {
+        original = original.attachment(
+            &format!("[FILE:/x/{index}].pdf"),
+            &format!("a{index}"),
+            b"x",
+        );
+    }
+    world.fake.seed(original);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "forward", "message": "m1", "to": ["carol@example.com"]}),
+    )
+    .await;
+    assert!(answer.len() <= 240, "{}", answer.len());
+    let whole = tokio::fs::read_to_string(saved_file(&answer))
+        .await
+        .expect("the whole answer");
+    assert!(whole.contains("(FILE:/x/0).pdf"), "{whole}");
+    assert!(!whole.contains("[FILE:"), "{whole}");
+}
+
+#[tokio::test]
+async fn the_second_backend_serves_the_writing_actions_too() {
+    double::seed(
+        "write@example.com",
+        &["Inbox"],
+        false,
+        message("w1", "wt1", "Alice <alice@example.com>", "Hello", 1_000),
+    );
+    double::seed(
+        "write@example.com",
+        &["Work"],
+        false,
+        message("w2", "wt2", "Bob <bob@example.com>", "Report", 1_001),
+    );
+    let world = World::with(vec![account("write@example.com", double::PROVIDER)])
+        .providers(&[double::PROVIDER]);
+    let service = world.service();
+
+    let sent = ask(
+        &service,
+        json!({"action": "send", "to": ["carol@example.com"], "subject": "Hi", "body": "there"}),
+    )
+    .await;
+    assert!(sent.contains("The message was sent."), "{sent}");
+    assert!(sent.contains("It is in Sent."), "{sent}");
+    let outbox = ask(&service, json!({"action": "list", "folder": "Sent"})).await;
+    assert_eq!(ids(&outbox).len(), 1, "{outbox}");
+
+    let created = ask(
+        &service,
+        json!({"action": "draft", "operation": "create", "to": ["carol@example.com"]}),
+    )
+    .await;
+    let draft = draft_id(&created);
+    let edited = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "subject": "Later"}),
+    )
+    .await;
+    assert_eq!(edited, format!("Draft {draft} is updated."));
+    let sent = ask(
+        &service,
+        json!({"action": "draft", "operation": "send", "draft": draft}),
+    )
+    .await;
+    assert!(sent.contains("The draft was sent."), "{sent}");
+
+    let replied = ask(
+        &service,
+        json!({"action": "reply", "message": "w1", "body": "thanks"}),
+    )
+    .await;
+    assert!(replied.contains("The message was sent."), "{replied}");
+    let forwarded = ask(
+        &service,
+        json!({"action": "forward", "message": "w2", "to": ["dave@example.com"], "body": "fyi"}),
+    )
+    .await;
+    assert!(forwarded.contains("The message was sent."), "{forwarded}");
+}
+
+#[tokio::test]
+async fn the_second_backend_files_and_marks_too() {
+    double::seed(
+        "filing@example.com",
+        &["Inbox"],
+        false,
+        message("f1", "ft1", "Alice <alice@example.com>", "Hello", 1_000),
+    );
+    double::seed(
+        "filing@example.com",
+        &["Work"],
+        false,
+        message("f2", "ft2", "Bob <bob@example.com>", "Report", 1_001),
+    );
+    let world = World::with(vec![account("filing@example.com", double::PROVIDER)])
+        .providers(&[double::PROVIDER]);
+    let service = world.service();
+
+    let moved = ask(
+        &service,
+        json!({"action": "move", "message": "f1", "folder": "Work", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(moved, "The message is in Work now.");
+    let work = ask(&service, json!({"action": "list", "folder": "Work"})).await;
+    assert_eq!(ids(&work), ["f2", "f1"], "{work}");
+    let out = ask(
+        &service,
+        json!({"action": "move", "message": "f1", "folder": "Work", "direction": "remove"}),
+    )
+    .await;
+    assert_eq!(out, "The message is no longer in Work.");
+
+    let archived = ask(&service, json!({"action": "archive", "message": "f1"})).await;
+    assert_eq!(archived, "The message is no longer in the inbox.");
+    let trashed = ask(
+        &service,
+        json!({"action": "trash", "message": "f2", "direction": "add"}),
+    )
+    .await;
+    assert_eq!(trashed, "The message is in the trash.");
+    let trash = ask(&service, json!({"action": "list", "folder": "Trash"})).await;
+    assert_eq!(ids(&trash), ["f2"], "{trash}");
+    let restored = ask(
+        &service,
+        json!({"action": "trash", "message": "f2", "direction": "remove"}),
+    )
+    .await;
+    assert_eq!(restored, "The message is no longer in the trash.");
+    let trash = ask(&service, json!({"action": "list", "folder": "Trash"})).await;
+    assert!(ids(&trash).is_empty(), "{trash}");
+    let inbox = ask(&service, json!({"action": "list", "folder": "Inbox"})).await;
+    assert!(
+        ids(&inbox).contains(&"f2".to_string()),
+        "a message taken out of the trash is back in the inbox: {inbox}"
+    );
+
+    let marked = ask(
+        &service,
+        json!({"action": "mark", "message": "f1", "state": "read"}),
+    )
+    .await;
+    assert_eq!(marked, "The message is marked read.");
+    let starred = ask(
+        &service,
+        json!({"action": "mark", "message": "f1", "state": "starred"}),
+    )
+    .await;
+    assert_eq!(starred, "The message is marked starred.");
+    assert_eq!(double::starred("filing@example.com", "f1"), Some(true));
+    let unstarred = ask(
+        &service,
+        json!({"action": "mark", "message": "f1", "state": "unstarred"}),
+    )
+    .await;
+    assert_eq!(unstarred, "The message is marked unstarred.");
+    assert_eq!(double::starred("filing@example.com", "f1"), Some(false));
+}
+
+#[tokio::test]
+async fn a_server_error_on_a_write_is_reported_as_unconfirmed() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.set(|controls| controls.fail_write = true);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    assert!(
+        answer.contains("did not confirm that the message was sent"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_reply_to_a_message_only_the_account_sent_names_no_one() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Me <me@gmail.com>",
+            "Note to self",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["SENT"])
+        .to("Me <me@gmail.com>")
+        .text("remember"),
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "reply", "message": "m1", "body": "noted", "reply_all": true}),
+    )
+    .await;
+    assert_eq!(answer, "The message names no one to reply to.");
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_plain_reply_never_addresses_the_account_itself() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Me <me@gmail.com>",
+            "Note to self",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["SENT"])
+        .to("Me <me@gmail.com>")
+        .text("remember"),
+    );
+    world.fake.seed(
+        Seeded::new(
+            "m2",
+            "t2",
+            "Me <me@gmail.com>",
+            "Sent to Alice",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["SENT"])
+        .to("Alice <alice@example.com>")
+        .text("for you"),
+    );
+    let service = world.service();
+    for message in ["m1", "m2"] {
+        let answer = ask(
+            &service,
+            json!({"action": "reply", "message": message, "body": "noted"}),
+        )
+        .await;
+        assert_eq!(answer, "The message names no one to reply to.");
+    }
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_reply_to_a_message_with_no_sender_names_no_one() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new("m1", "t1", "", "Anonymous", at("2026-03-10T12:00:00Z"))
+            .labels(&["INBOX"])
+            .text("no sender"),
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "reply", "message": "m1", "body": "hello"}),
+    )
+    .await;
+    assert_eq!(answer, "The message names no one to reply to.");
+    assert!(world.fake.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_draft_message_is_refused_plainly_when_an_action_cannot_change_it() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed(
+        Seeded::new(
+            "m1",
+            "t1",
+            "Alice <alice@example.com>",
+            "Half written",
+            at("2026-03-10T12:00:00Z"),
+        )
+        .labels(&["DRAFT"])
+        .text("half written"),
+    );
+    let service = world.service();
+    let archived = ask(&service, json!({"action": "archive", "message": "m1"})).await;
+    assert!(
+        archived.contains("does not let a draft message be changed this way"),
+        "{archived}"
+    );
+    let marked = ask(
+        &service,
+        json!({"action": "mark", "message": "m1", "state": "read"}),
+    )
+    .await;
+    assert!(
+        marked.contains("does not let a draft message be changed this way"),
+        "{marked}"
+    );
+    let filed = ask(
+        &service,
+        json!({"action": "move", "message": "m1", "folder": "Label_1", "direction": "add"}),
+    )
+    .await;
+    assert!(
+        filed.contains("does not let a draft message be changed this way"),
+        "{filed}"
+    );
+    let trashed = ask(
+        &service,
+        json!({"action": "trash", "message": "m1", "direction": "add"}),
+    )
+    .await;
+    assert!(
+        trashed.contains("does not let a draft message be changed this way"),
+        "{trashed}"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_that_quotes_the_message_names_no_limit() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.set(|controls| controls.echo_request = true);
+    let service = world.service();
+    let path = file(&world, "large.bin", &vec![9u8; 6 * 1024 * 1024]);
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "subject": "the size is 5 MB and it exceeds what you allow",
+            "attach": [path],
+        }),
+    )
+    .await;
+    assert!(!answer.contains("5 MB"), "{answer}");
+    assert!(answer.contains("HTTP 400"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_refusal_that_quotes_a_json_message_names_no_limit() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.set(|controls| controls.echo_request = true);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "subject": "the size is 5 MB and it exceeds what you allow",
+            "body": "small enough",
+        }),
+    )
+    .await;
+    assert!(!answer.contains("5 MB"), "{answer}");
+    assert!(answer.contains("HTTP 400"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_write_error_never_carries_the_message_it_was_writing() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.set(|controls| controls.echo_request = true);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({
+            "action": "send",
+            "to": ["alice@example.com"],
+            "subject": "Private",
+            "body": "the private body",
+        }),
+    )
+    .await;
+    assert!(!answer.contains("the private body"), "{answer}");
+    assert!(!answer.contains("Private"), "{answer}");
+    assert!(answer.contains("HTTP 400"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_draft_with_an_attachment_too_large_for_a_json_request_is_kept() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let path = file(&world, "large.bin", &vec![9u8; 6 * 1024 * 1024]);
+    let created = ask(
+        &service,
+        json!({
+            "action": "draft",
+            "operation": "create",
+            "to": ["alice@example.com"],
+            "attach": [path],
+        }),
+    )
+    .await;
+    assert!(created.contains("is saved."), "{created}");
+    assert!(
+        world
+            .fake
+            .requests()
+            .iter()
+            .any(|request| request.url.contains("/upload/")),
+        "the draft did not take the upload path"
+    );
+    let draft = draft_id(&created);
+    let edited = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "subject": "Later"}),
+    )
+    .await;
+    assert!(
+        edited.contains(&format!("Draft {draft} is updated.")),
+        "{edited}"
+    );
+    assert!(
+        world
+            .fake
+            .requests()
+            .iter()
+            .any(|request| request.method == "PUT" && request.url.contains("/upload/")),
+        "the draft edit did not take the upload path with a PUT"
+    );
+    assert_eq!(
+        world.fake.uploads().last(),
+        Some(&json!({ "message": {} })),
+        "a draft upload carries the Draft resource, not a bare Message resource"
+    );
+    ask(
+        &service,
+        json!({"action": "draft", "operation": "send", "draft": draft}),
+    )
+    .await;
+    let sent = world.fake.sent();
+    assert_eq!(sent[0].message.subject, "Later");
+    assert_eq!(sent[0].message.attachments[0].bytes.len(), 6 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn a_draft_carrying_what_the_tool_would_not_write_back_is_not_rewritten() {
+    let drafts: [(&str, &[u8]); 6] = [
+        (
+            "a part whose type would change",
+            b"MIME-Version: 1.0\r\nSubject: from elsewhere\r\nContent-Type: multipart/mixed; \
+              boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nthe text\r\n--b\r\n\
+              Content-Type: image/png\r\nContent-Disposition: inline; filename=\"logo.png\"\r\n\
+              Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n--b--\r\n",
+        ),
+        (
+            "an encoded word the tool cannot decode",
+            b"MIME-Version: 1.0\r\nSubject: =?ISO-8859-1?B?Y2Fm6Q==?=\r\n\r\nhello\r\n",
+        ),
+        (
+            "a header the tool does not write",
+            b"MIME-Version: 1.0\r\nReferences: <a@example.org>\r\nSubject: from elsewhere\r\n\r\n\
+              hello\r\n",
+        ),
+        (
+            "a disposition the tool does not write",
+            b"MIME-Version: 1.0\r\nSubject: from elsewhere\r\nContent-Type: multipart/mixed; \
+              boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\nContent-Disposition: \
+              inline\r\n\r\nthe text\r\n--b--\r\n",
+        ),
+        (
+            "a multipart head the tool does not compose",
+            b"MIME-Version: 1.0\r\nSubject: from elsewhere\r\nContent-Type: multipart/related; \
+              boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nthe text\r\n--b--\r\n",
+        ),
+        (
+            "a multipart head carrying a parameter the tool does not write",
+            b"MIME-Version: 1.0\r\nSubject: from elsewhere\r\nContent-Type: multipart/mixed; \
+              boundary=\"b\"; type=\"text/plain\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n\
+              the text\r\n--b--\r\n",
+        ),
+    ];
+    for (what, raw) in drafts {
+        let world = World::with(vec![google_account("me@gmail.com")]);
+        world.fake.seed_draft("draft-1", raw, None);
+        let service = world.service();
+        let answer = ask(
+            &service,
+            json!({"action": "draft", "operation": "edit", "draft": "draft-1", "subject": "Later"}),
+        )
+        .await;
+        assert!(
+            answer.contains("editing it here would drop what else it carries"),
+            "a draft carrying {what} was not refused: {answer}"
+        );
+        assert!(
+            !world
+                .fake
+                .requests()
+                .iter()
+                .any(|request| request.method == "PUT"),
+            "a draft carrying {what} was written over"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_draft_from_the_account_itself_is_rewritten() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed_draft(
+        "draft-12",
+        b"From: Me <me@gmail.com>\r\nSubject: from elsewhere\r\n\r\nhello\r\n",
+        None,
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": "draft-12", "subject": "Later"}),
+    )
+    .await;
+    assert!(answer.contains("is updated"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_send_whose_answer_cannot_be_written_is_still_reported_as_sent() {
+    let world = World::with(vec![google_account("me@gmail.com")]).budget(30);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    assert!(answer.starts_with("The message was sent."), "{answer}");
+    assert!(answer.len() <= 30, "{answer}");
+    assert_eq!(world.fake.sent().len(), 1, "the message was sent");
+}
+
+#[tokio::test]
+async fn a_write_whose_answer_cannot_be_written_to_the_directory_says_so_within_the_budget() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let blocked = dir.path().join("not-a-directory");
+    std::fs::write(&blocked, b"x").expect("a file where the directory should be");
+    let world = World::with(vec![google_account("me@gmail.com")])
+        .budget(200)
+        .output(&blocked);
+    let mut original = Seeded::new(
+        "m1",
+        "t1",
+        "Alice <alice@example.com>",
+        "Report",
+        at("2026-03-10T12:00:00Z"),
+    )
+    .labels(&["INBOX"])
+    .text("see attached");
+    for index in 0..40 {
+        original = original.attachment(&format!("report{index}.pdf"), &format!("a{index}"), b"x");
+    }
+    world.fake.seed(original);
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "forward", "message": "m1", "to": ["carol@example.com"]}),
+    )
+    .await;
+    assert!(answer.starts_with("The message was sent."), "{answer}");
+    assert!(answer.contains("could not be written"), "{answer}");
+    assert!(answer.len() <= 200, "{}", answer.len());
+    assert_eq!(world.fake.sent().len(), 1, "the message was sent");
+}
+
+#[tokio::test]
+async fn every_write_keeps_its_answer_when_the_answer_cannot_be_written() {
+    let world = mailbox();
+    let roomy = world.service();
+    let first = draft_id(
+        &ask(
+            &roomy,
+            json!({"action": "draft", "operation": "create", "to": ["alice@example.com"]}),
+        )
+        .await,
+    );
+    let second = draft_id(
+        &ask(
+            &roomy,
+            json!({"action": "draft", "operation": "create", "to": ["bob@example.com"]}),
+        )
+        .await,
+    );
+    let tight = world.service_budgeted(17);
+    for (arguments, fact) in [
+        (
+            json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+            "The message was",
+        ),
+        (
+            json!({"action": "reply", "message": "m1", "body": "thanks"}),
+            "The message was",
+        ),
+        (
+            json!({"action": "forward", "message": "m1", "to": ["carol@example.com"]}),
+            "The message was",
+        ),
+        (
+            json!({"action": "draft", "operation": "create", "to": ["carol@example.com"]}),
+            "Draft ",
+        ),
+        (
+            json!({"action": "draft", "operation": "edit", "draft": first, "subject": "Later"}),
+            "Draft ",
+        ),
+        (
+            json!({"action": "draft", "operation": "send", "draft": second}),
+            "The draft was",
+        ),
+        (
+            json!({"action": "draft", "operation": "discard", "draft": first}),
+            "Draft ",
+        ),
+        (
+            json!({"action": "move", "message": "m1", "folder": "Label_1", "direction": "add"}),
+            "The message is in",
+        ),
+        (
+            json!({"action": "archive", "message": "m1"}),
+            "The message is no",
+        ),
+        (
+            json!({"action": "trash", "message": "m2", "direction": "add"}),
+            "The message is in",
+        ),
+        (
+            json!({"action": "mark", "message": "m3", "state": "read"}),
+            "The message is ma",
+        ),
+        (json!({"action": "default"}), "The default "),
+        (json!({"action": "forget"}), "Forgot "),
+    ] {
+        let answer = ask(&tight, arguments).await;
+        assert!(answer.len() <= 17, "{answer:?}");
+        assert!(
+            answer.starts_with(fact),
+            "{answer:?} does not begin with {fact:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_draft_edit_keeps_the_conversation_the_draft_joined() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    world.fake.seed_draft(
+        "draft-7",
+        b"MIME-Version: 1.0\r\nSubject: from elsewhere\r\n\r\nhello\r\n",
+        Some("t7"),
+    );
+    let service = world.service();
+    let answer = ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": "draft-7", "subject": "Later"}),
+    )
+    .await;
+    assert!(answer.contains("is updated"), "{answer}");
+    let written = world
+        .fake
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "PUT")
+        .expect("the draft write");
+    let body = String::from_utf8_lossy(&written.body);
+    assert!(
+        body.contains(r#""threadId":"t7""#),
+        "the edited draft lost its conversation: {body}"
+    );
+}
+
+#[tokio::test]
+async fn every_write_names_the_verb_its_endpoint_takes() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    let created = ask(
+        &service,
+        json!({"action": "draft", "operation": "create", "to": ["alice@example.com"]}),
+    )
+    .await;
+    let draft = draft_id(&created);
+    ask(
+        &service,
+        json!({"action": "draft", "operation": "edit", "draft": draft, "subject": "Later"}),
+    )
+    .await;
+    ask(
+        &service,
+        json!({"action": "send", "to": ["alice@example.com"], "body": "hello"}),
+    )
+    .await;
+    ask(
+        &service,
+        json!({"action": "draft", "operation": "discard", "draft": draft}),
+    )
+    .await;
+    let writes: Vec<(String, String)> = world
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request
+                .url
+                .starts_with("https://gmail.googleapis.com/gmail/")
+        })
+        .map(|request| {
+            (
+                request.method.clone(),
+                request
+                    .url
+                    .split("/users/me/")
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    for (method, path) in [
+        ("POST", "drafts".to_string()),
+        ("PUT", format!("drafts/{draft}")),
+        ("POST", "messages/send".to_string()),
+        ("DELETE", format!("drafts/{draft}")),
+    ] {
+        assert!(
+            writes.contains(&(method.to_string(), path.clone())),
+            "{method} {path} is not among {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_reading_action_refuses_an_argument_only_a_write_takes() {
+    let world = World::with(vec![google_account("me@gmail.com")]);
+    let service = world.service();
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "folders", "to": ["alice@example.com"]})
+        )
+        .await,
+        "The `folders` action does not take `to`."
+    );
+}
+
+#[tokio::test]
+async fn a_writing_action_refuses_an_argument_it_does_not_take() {
+    let world = mailbox();
+    let service = world.service();
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "reply", "message": "m1", "to": ["a@example.com"]})
+        )
+        .await,
+        "The `reply` action does not take `to`."
+    );
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "forward", "message": "m1", "subject": "x"})
+        )
+        .await,
+        "The `forward` action does not take `subject`."
+    );
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "send", "to": ["a@example.com"], "reply_all": true})
+        )
+        .await,
+        "The `send` action does not take `reply_all`."
+    );
+}
+
+#[tokio::test]
+async fn a_draft_operation_refuses_an_argument_it_does_not_take() {
+    let world = mailbox();
+    let service = world.service();
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "draft", "operation": "create", "draft": "d1"})
+        )
+        .await,
+        "The `draft` operation `create` does not take `draft`."
+    );
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "draft", "operation": "send", "draft": "d1", "to": ["a@example.com"]})
+        )
+        .await,
+        "The `draft` operation `send` does not take `to`."
+    );
+}
+
+#[tokio::test]
+async fn a_filing_action_that_names_nothing_says_what_to_name() {
+    let world = mailbox();
+    let service = world.service();
+    assert_eq!(
+        ask(
+            &service,
+            json!({"action": "move", "message": "m1", "folder": "Label_1"})
+        )
+        .await,
+        "Name the direction: `add` or `remove`."
+    );
+    assert_eq!(
+        ask(&service, json!({"action": "mark", "message": "m1"})).await,
+        "Name the state: `read`, `unread`, `starred` or `unstarred`."
+    );
+}
+
+#[tokio::test]
+async fn a_draft_that_names_no_operation_says_what_to_name() {
+    let world = mailbox();
+    let service = world.service();
+    assert_eq!(
+        ask(&service, json!({"action": "draft"})).await,
+        "Name the draft operation: `create`, `edit`, `send` or `discard`."
+    );
 }
